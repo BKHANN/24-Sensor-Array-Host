@@ -1,0 +1,48 @@
+[workspace]
+members = ["crates/capture", "crates/devices", "crates/history", "crates/chart", "crates/experiment"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license-file = "LICENSE"
+version = "0.6.0"
+
+[workspace.dependencies]
+egui = "0.33.3"
+history = { path = "crates/history" }
+
+[package]
+name = "serial24"
+edition.workspace = true
+license-file.workspace = true
+version.workspace = true
+default-run = "serial24"
+
+[dependencies]
+experiment = { path = "crates/experiment" }
+devices = { path = "crates/devices" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rfd = { version = "0.15", default-features = false }
+capture = { path = "crates/capture" }
+chart = { path = "crates/chart" }
+history.workspace = true
+egui.workspace = true
+eframe = { version = "0.33.3", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "accesskit"] }
+image = {version = "0.25", default-features = false, features = ["png","ico"]}
+egui_software_backend = {version = "0.0.2", default-features = false, features = ["std"]}
+egui-winit = { version = "0.33.3", default-features = false }
+winit = "0.30"
+softbuffer = "0.4"
+bytemuck = "1"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 8
+strip = "symbols"
+
+[profile.dev.package.egui_software_backend]
+opt-level = 3

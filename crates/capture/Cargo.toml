@@ -1,0 +1,14 @@
+[package]
+name = "capture"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+devices = { path = "../devices" }
+serialport = { version = "4.8", default-features = false }
+crossbeam-channel = "0.5"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,14 @@
+{
+  "id": "temperature8",
+  "revision": 1,
+  "fields": [
+    {"key": "temp1", "name": "探头 1", "unit": "°C", "group": "温度", "decimals": 2},
+    {"key": "temp2", "name": "探头 2", "unit": "°C", "group": "温度", "decimals": 2},
+    {"key": "temp3", "name": "探头 3", "unit": "°C", "group": "温度", "decimals": 2},
+    {"key": "temp4", "name": "探头 4", "unit": "°C", "group": "温度", "decimals": 2},
+    {"key": "temp5", "name": "探头 5", "unit": "°C", "group": "温度", "decimals": 2},
+    {"key": "temp6", "name": "探头 6", "unit": "°C", "group": "温度", "decimals": 2},
+    {"key": "temp7", "name": "探头 7", "unit": "°C", "group": "温度", "decimals": 2},
+    {"key": "temp8", "name": "探头 8", "unit": "°C", "group": "温度", "decimals": 2}
+  ]
+}

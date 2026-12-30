@@ -1,0 +1,4 @@
+* text=auto eol=lf
+# These inputs require literal CRLF in every checkout.
+*.cmd -text
+/crates/experiment/tests/fixtures/simulated.txt -text

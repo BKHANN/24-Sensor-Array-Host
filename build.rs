@@ -24,13 +24,18 @@ fn main() {
     }
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let out = dir.join("serial24.o");
-    let rc = if icon {
+    // MinGW passes the input to cmd.exe's type command. Give it a bare
+    // filename even when Cargo's output path has spaces or mixed separators.
+    let resource_dir = if icon {
         let resource = fs::read_to_string(assets.join("serial24.rc")).unwrap();
         let local = dir.join("serial24.rc");
         fs::write(&local, format!("1 ICON \"tubiao.ico\"\n{resource}")).unwrap();
-        local
+        for file in ["serial24.manifest", "tubiao.ico"] {
+            fs::copy(assets.join(file), dir.join(file)).unwrap();
+        }
+        &dir
     } else {
-        PathBuf::from("serial24.rc")
+        &assets
     };
     // The RC script is self-contained. Avoid the C compiler entirely.
     let input = if cfg!(windows) {
@@ -39,10 +44,8 @@ fn main() {
         "--preprocessor=cat"
     };
     let status = Command::new(env::var_os("WINDRES").unwrap_or_else(|| "windres".into()))
-        .current_dir("assets")
-        .args([input, "-i"])
-        .arg(rc)
-        .args(["-O", "coff", "-o"])
+        .current_dir(resource_dir)
+        .args([input, "-i", "serial24.rc", "-O", "coff", "-o"])
         .arg(&out)
         .status()
         .expect("Windows GNU builds need windres in PATH");

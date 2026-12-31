@@ -24,7 +24,7 @@ pub fn run(root: &Path) -> Result<(), String> {
             draft,
             source: "模拟自检".into(),
             modified: false,
-            meters: vec![Meter::new(1, 38), Meter::new(6, 43)],
+            meters: vec![Meter::new(1, 33), Meter::new(6, 38)],
             extra: 1,
         }),
     };
@@ -80,16 +80,23 @@ pub fn run(root: &Path) -> Result<(), String> {
         || !info.clean()
         || samples != 4
         || responses != 6
+        || info.format != 2
+        || history.gas.len() != 2
+        || history
+            .gas
+            .iter()
+            .any(|t| t.end() != 4 || (0..4).any(|sec| t.get(4, sec) != Some(28.63)))
+        || history.gas[0].get(0, 0) == Some(12.)
         || info.files.len() != 4
         || !info.files.iter().all(|f| f.confirmed == 4)
         || history.series.len() != 2
         || !history.series.iter().all(|t| t.end() == 4)
-        || info.finish.iter().map(|f| f.address).collect::<Vec<_>>() != [38, 43]
+        || info.finish.iter().map(|f| f.address).collect::<Vec<_>>() != [33, 38]
     {
         return Err("模拟实验或回放核对失败".into());
     }
     println!(
-        "Serial24 simulated dual-port experiment passed, 4 aligned samples, 6 ACKs, validated replay, {}",
+        "Serial24 simulated dual-port experiment passed, 4 aligned samples, 6 ACKs, 8 readings, validated replay, {}",
         dir.display()
     );
     Ok(())

@@ -87,6 +87,8 @@ enum Dialog {
     Replace,
     Participants,
     Addresses,
+    Meter,
+    ConfirmRange,
     Profile,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -417,6 +419,9 @@ impl Studio {
             self.send(Action::Preview(false));
             self.heater.preview = false;
         }
+        if self.page == Page::Flow {
+            self.gas.monitoring = false;
+        }
         if self.page == Page::Overview && !self.charts.pinned {
             self.charts.panel = false;
         }
@@ -571,6 +576,8 @@ impl Studio {
                 }
             }
             Notice::Levels(levels) => self.heater.levels = levels,
+            Notice::Readings(sec, values) => self.meter_readings(sec, values),
+            Notice::Serviced(result) => self.meter_result(result),
             Notice::Heat(result) => {
                 self.heater.waiting = false;
                 match result {
@@ -604,7 +611,7 @@ impl Studio {
                 if !failed.is_empty() {
                     self.fail(format!("{} 未确认，请检查流量计", failed.join("、")))
                 } else if batch == experiment::Batch::Manual {
-                    self.flash("手动目标已应答，实测流量未知")
+                    self.flash("手动目标已应答，请核对实测流量")
                 }
             }
             Notice::Started { dir, info, origin } => {
@@ -702,6 +709,11 @@ impl Studio {
                     Operation::ReadOnly => self.testing = false,
                     Operation::Heat => self.heater.waiting = false,
                     Operation::Manual => self.gas.finish_manual(),
+                    Operation::Probe => self.gas.probing = false,
+                    Operation::Service => {
+                        self.gas.servicing = false;
+                        self.gas.busy = false;
+                    }
                 }
                 self.dispatch(Notice::Error(e));
             }

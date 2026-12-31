@@ -386,6 +386,23 @@ fn workstation_screens() {
     t.hit("取消");
     t.app.go(Page::Flow);
     t.snap("flow");
+    t.hit("读取实测");
+    t.wait(|a| !a.gas.probing && a.gas.rows.iter().all(flow::Row::has_reading));
+    t.hit("实测详情");
+    t.snap("red-mfc");
+    t.hit("状态与量程…");
+    t.hit("查询状态");
+    t.wait(|a| !a.gas.servicing);
+    t.hit("查询量程");
+    t.wait(|a| !a.gas.servicing);
+    t.snap("red-range");
+    t.hit("正整数");
+    t.frame(vec![egui::Event::Text("100".into())]);
+    t.hit("写入量程…");
+    t.snap("red-confirm");
+    t.hit("取消");
+    t.hit("关闭");
+    t.hit("实测详情");
     t.hit("编辑设备配置");
     t.snap("flow-config");
     t.hit("完成配置");
@@ -777,6 +794,54 @@ fn workstation_performance() {
         println!(
             "{tag} ms, p50={:.3}, p95={:.3}, max={:.3}",
             times[59], times[113], times[119]
+        );
+    }
+    // Same path, plot and data. Isolate CPU work ahead of the graphics backend.
+    t.app.charts.view.x = Some(plot::Span(135., 500134.));
+    let area = t.app.charts.view.plot.unwrap();
+    for enabled in [true, false] {
+        t.app.config.hover_readings = enabled;
+        let mut times = Vec::new();
+        let mut complete = Vec::new();
+        for i in 0..135 {
+            let at = pos2(
+                area.left() + area.width() * (0.05 + (i % 120) as f32 * 0.0075),
+                area.center().y,
+            );
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, t.size)),
+                time: Some(t.time),
+                events: vec![egui::Event::PointerMoved(at)],
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(1.);
+            t.time += 0.016;
+            let start = Instant::now();
+            let out = t.ctx.run(input, |ctx| t.app.draw(ctx));
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            let scene = Scene::prepare(&t.ctx, out, None);
+            renderer.paint(&mut pixels, 1360, 860, scene);
+            let frame_ms = start.elapsed().as_secs_f64() * 1000.;
+            std::hint::black_box(&pixels);
+            if i >= 15 {
+                assert_eq!(t.app.charts.view.hover.is_some(), enabled);
+                times.push(ms);
+                complete.push(frame_ms);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "pointer-only hover={enabled} egui UI ms, p50={:.3}, p95={:.3}, max={:.3}",
+            times[59], times[113], times[119]
+        );
+        complete.sort_by(f64::total_cmp);
+        println!(
+            "pointer-only hover={enabled} including software raster ms, p50={:.3}, p95={:.3}, max={:.3}",
+            complete[59], complete[113], complete[119]
         );
     }
 }

@@ -205,7 +205,7 @@ impl Studio {
                             })
                             .collect();
                         if self.schema.array() {
-                            files.push(("mfc.csv", "联动实验的步骤与目标".to_owned()));
+                            files.push(("mfc.csv", "配气步骤、目标、实测流量、入口压力、阀门开度与气路温度".to_owned()));
                         }
                         files.push((archive::META, "设备定义、脚本、事件与保存结果".to_owned()));
                         for (file, detail) in files {
@@ -236,6 +236,8 @@ impl Studio {
                                 }
                             });
                         });
+                        ui.checkbox(&mut self.config.hover_readings, "鼠标悬停读数")
+                            .on_hover_text("在实时曲线、加热趋势和历史回放中随指针显示读数。关闭后仍可单击选时。");
                         ui.label(s.sub("点击色块可自定义颜色。隐藏曲线不会减少采集或保存的字段。"));
                         ui.add_space(5.);
                         if !self.schema.array() && self.schema.groups.len() > 1 {
@@ -282,7 +284,11 @@ impl Studio {
 
     pub(super) fn connections(&mut self, ui: &mut Ui) {
         let s = self.skin;
-        let idle = !self.live.busy() && !self.testing && !self.gas.busy && !self.heater.waiting;
+        let idle = !self.live.busy()
+            && !self.testing
+            && !self.gas.busy
+            && !self.gas.probing
+            && !self.heater.waiting;
         ui.horizontal(|ui| {
             ui.label(s.text("串口与设备", 15.).strong());
             ui.label(s.sub(&self.schema.id));
@@ -424,7 +430,8 @@ impl Studio {
                         } else {
                             ui.horizontal(|ui| {
                                 let count = self.gas.rows.iter().filter(|r| r.delivery.as_ref().is_some_and(|d| d.status == Receipt::Confirmed)).count();
-                                ui.label(s.sub(format!("已配置 {} 台    ·    {count} 台已应答    ·    实测流量未知", self.config.meters.len())));
+                                let measured = self.gas.rows.iter().filter(|r| r.has_reading()).count();
+                                ui.label(s.sub(format!("已配置 {} 台    ·    {count} 台已应答    ·    {measured} 台有实测", self.config.meters.len())));
                                 right(ui, |ui| {
                                     if s.button(ui, "管理流量计", true).clicked() {
                                         self.go(Page::Flow)

@@ -1,4 +1,5 @@
 use super::skin::Skin;
+use devices::mfc::{FIRST_ADDRESS, MAX_METERS};
 use experiment::{Port, archive, script::Meter};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -67,6 +68,8 @@ pub struct Settings {
     pub interval: u64,
     pub meters: Vec<MeterConfig>,
     pub first: u8,
+    #[serde(default)]
+    pub mfc_map_revision: u8,
     pub collapsed: bool,
     pub pinned: bool,
     pub extra_dirs: Vec<PathBuf>,
@@ -77,6 +80,7 @@ pub struct Settings {
     pub device: Option<PathBuf>,
     pub marks: bool,
     pub climate: bool,
+    pub hover_readings: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -91,8 +95,11 @@ impl Default for Settings {
             }),
             root: PathBuf::new(),
             interval: 60,
-            meters: (1..=6).map(|n| MeterConfig::new(n, 37 + n as u8)).collect(),
-            first: 38,
+            meters: (1..=6)
+                .map(|n| MeterConfig::new(n, FIRST_ADDRESS - 1 + n as u8))
+                .collect(),
+            first: FIRST_ADDRESS,
+            mfc_map_revision: 1,
             collapsed: false,
             pinned: false,
             extra_dirs: vec![],
@@ -103,6 +110,7 @@ impl Default for Settings {
             device: None,
             marks: true,
             climate: true,
+            hover_readings: false,
         }
     }
 }
@@ -127,8 +135,25 @@ impl Settings {
             v.interval = 60
         }
         if v.meters.is_empty() {
-            v.meters = Self::default().meters
+            v.meters = Self::default().meters;
+            v.first = FIRST_ADDRESS;
         }
+        // Correct only the exact former default sequence. A custom map
+        // requires review rather than silently reassigning physical devices.
+        if v.mfc_map_revision == 0
+            && v.first == 38
+            && v.meters.len() <= MAX_METERS
+            && v.meters
+                .iter()
+                .enumerate()
+                .all(|(i, m)| m.id == i as u32 + 1 && m.address == 38 + i as u8)
+        {
+            v.first = FIRST_ADDRESS;
+            for (i, m) in v.meters.iter_mut().enumerate() {
+                m.address = FIRST_ADDRESS + i as u8;
+            }
+        }
+        v.mfc_map_revision = 1;
         if v.meters.len() > 256 {
             v.meters.truncate(256)
         }
@@ -142,6 +167,37 @@ impl Settings {
             .map_err(|e| format!("无法保存偏好 · {e}"))
     }
 }
+#[test]
+fn old_default_map_migrates_without_changing_user_scales_or_custom_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = Settings {
+        first: 38,
+        ..Settings::read(dir.path())
+    };
+    for (i, meter) in v.meters.iter_mut().enumerate() {
+        meter.address = 38 + i as u8;
+    }
+    v.meters[4].full_scale = 752.;
+    v.meters[0].name = "测试气".into();
+    let mut legacy = serde_json::to_value(&v).unwrap();
+    legacy.as_object_mut().unwrap().remove("mfc_map_revision");
+    archive::save_json(&dir.path().join("studio.json"), &legacy).unwrap();
+    let migrated = Settings::read(dir.path());
+    assert_eq!(migrated.first, 33);
+    assert_eq!(migrated.meters[5].address, 38);
+    assert_eq!(migrated.meters[4].full_scale, 752.);
+    assert_eq!(migrated.meters[0].name, "测试气");
+    v.meters[1].address = 35;
+    legacy["meters"][1]["address"] = 35.into();
+    archive::save_json(&dir.path().join("studio.json"), &legacy).unwrap();
+    assert_eq!(Settings::read(dir.path()), v);
+    // A new, intentionally configured single meter at address 38 must
+    // never be remapped on the next restart.
+    v.meters.truncate(1);
+    v.save(dir.path()).unwrap();
+    assert_eq!(Settings::read(dir.path()).meters[0].address, 38);
+}
+
 #[test]
 fn preferences_do_not_persist_temporary_controls() {
     let dir = tempfile::tempdir().unwrap();

@@ -287,6 +287,21 @@ impl Archive {
                 let text = format!("{:.6}", target.sccm);
                 values.push(text.trim_end_matches('0').trim_end_matches('.').into());
             }
+            if self.info.format == 2 {
+                for m in &plan.meters {
+                    if let Some(v) = row.gas.get(&m.id) {
+                        values.extend([
+                            format!("{:.6}", v.percent),
+                            format!("{:.6}", v.sccm(m.full_scale)),
+                            format!("{:.6}", v.pressure_kpa),
+                            format!("{:.6}", v.valve_percent),
+                            format!("{:.2}", v.temperature_c),
+                        ]);
+                    } else {
+                        values.resize(values.len() + 5, String::new());
+                    }
+                }
+            }
             self.tables.last_mut().unwrap().append(&values)?;
         }
         self.info.frontier.observe(&row);
@@ -397,7 +412,7 @@ mod tests {
     };
     fn example(linked: bool) -> Meta {
         let plan = linked.then(|| {
-            let meters: Vec<_> = (1..=4).map(|id| Meter::new(id, id as u8 + 37)).collect();
+            let meters: Vec<_> = (1..=4).map(|id| Meter::new(id, id as u8 + 32)).collect();
             let txt = include_str!("../tests/fixtures/simulated.txt");
             let draft = Draft::parse(txt).unwrap();
             assert_eq!(draft.txt(), txt);
@@ -424,6 +439,7 @@ mod tests {
     }
     fn empty(sec: u64) -> Row {
         Row {
+            gas: Default::default(),
             sec,
             readings: vec![None, None],
         }
@@ -479,6 +495,51 @@ mod tests {
             assert_eq!(bytes.matches('\u{feff}').count(), 1);
             assert_eq!(bytes.matches("\r\n").count(), 4200);
             assert!(bytes.lines().all(|l| l.split(',').count() == len));
+        }
+    }
+    #[test]
+    fn measured_rows_preserve_per_meter_gaps_and_old_target_only_history() {
+        let root = tempfile::tempdir().unwrap();
+        for format in [1, 2] {
+            let mut info = example(true);
+            info.format = format;
+            let mut a = Archive::create(root.path(), info).unwrap();
+            let (tx, _) = unbounded();
+            let mut row = empty(0);
+            row.gas.insert(
+                2,
+                devices::mfc::Reading {
+                    percent: 10.25,
+                    pressure_kpa: 23.,
+                    valve_percent: 1.2,
+                    temperature_c: 28.63,
+                },
+            );
+            a.push(row).unwrap();
+            a.push(empty(1)).unwrap();
+            a.save(true, &tx);
+            let replay = crate::replay::open(&a.dir).unwrap();
+            assert!(
+                !replay.entry.issues.iter().any(|s| s.contains("mfc.csv")),
+                "{:?}",
+                replay.entry.issues
+            );
+            if format == 1 {
+                assert!(replay.gas.is_empty());
+                continue;
+            }
+            assert_eq!(replay.gas.len(), 4);
+            assert!(
+                replay
+                    .gas
+                    .iter()
+                    .all(|t| t.len() == 2 && t.get(0, 1).is_none())
+            );
+            assert_eq!(replay.gas[0].get(0, 0), None);
+            let measured = &replay.gas[1];
+            for (ch, val) in [10.25, 20.5, 23., 1.2, 28.63].into_iter().enumerate() {
+                assert!((measured.get(ch, 0).unwrap() - val).abs() < 0.00001);
+            }
         }
     }
     #[test]

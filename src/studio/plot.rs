@@ -3,7 +3,7 @@ use super::{config::Curves, skin::*};
 use egui::*;
 use experiment::{Schema, script::Plan};
 use history::Traces;
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 // egui counts rapid clicks globally, even if the first one opened the
 // channel panel. Only pair nearby primary clicks on the very same widget.
@@ -34,7 +34,7 @@ pub(super) fn double_click_here(resp: &Response) -> bool {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Pen {
     pub field: usize,
     pub key: String,
@@ -426,11 +426,85 @@ pub struct Graph<'a> {
     pub chart: usize,
     pub empty: &'a str,
 }
+
+// One scene per chart in this window. Keep neither the sample buffers nor
+// the script in the cache. Pointer-only frames can reuse the projected paths.
+#[derive(PartialEq)]
+struct SceneKey {
+    revision: (u64, u64),
+    rect: Rect,
+    skin: Skin,
+    dual: bool,
+    x: Option<Span>,
+    y: [Option<Span>; 2],
+    focus: Option<usize>,
+    select: Option<u64>,
+}
+struct CachedPlot {
+    key: SceneKey,
+    pens: Vec<Pen>,
+    empty: String,
+    markers: Vec<(u64, u64, bool)>,
+    drawing: Drawing,
+}
 pub fn area(rect: Rect) -> Rect {
     let side = if rect.width() < 480. { 44. } else { 64. };
     Rect::from_min_max(rect.min + vec2(side, 10.), rect.max - vec2(side, 25.))
 }
 impl Graph<'_> {
+    pub fn screen(&self, painter: &Painter, s: Skin, rect: Rect, view: &View) {
+        let render = || {
+            let mut d = Drawing::default();
+            self.paint(&mut d, s, rect, view, false);
+            d
+        };
+        // Cursor overlays move every frame. Do not evict a stable plot on
+        // mouse motion or during an in-progress gesture.
+        if view.hover.is_some() || view.drag.is_some() {
+            render().draw(painter);
+            return;
+        }
+        let key = SceneKey {
+            revision: self.data.revision(),
+            rect,
+            skin: s,
+            dual: self.dual,
+            x: view.x,
+            y: [view.y[self.chart * 2], view.y[self.chart * 2 + 1]],
+            focus: view.focus,
+            select: view.select,
+        };
+        let markers = self
+            .plan
+            .filter(|_| self.marks)
+            .into_iter()
+            .flat_map(|p| p.steps.iter())
+            .map(|step| (step.start, step.end(), step.finish()));
+        let id = Id::new(("studio-plot", self.chart));
+        let cached = painter
+            .ctx()
+            .data_mut(|d| d.get_temp::<Arc<CachedPlot>>(id));
+        if let Some(c) = cached
+            && c.key == key
+            && c.pens == self.pens
+            && c.empty == self.empty
+            && markers.clone().eq(c.markers.iter().copied())
+        {
+            c.drawing.draw(painter);
+            return;
+        }
+        let drawing = render();
+        drawing.draw(painter);
+        let cached = Arc::new(CachedPlot {
+            key,
+            pens: self.pens.to_vec(),
+            empty: self.empty.into(),
+            markers: markers.collect(),
+            drawing,
+        });
+        painter.ctx().data_mut(|d| d.insert_temp(id, cached));
+    }
+
     fn axes(&self, view: &View, body: Rect) -> (Span, [Span; 2]) {
         let x = view.x.unwrap_or_else(|| Span::auto(self.data));
         let divs = (body.height() as f64 / 37.).clamp(2., 9.);
@@ -441,7 +515,13 @@ impl Graph<'_> {
         (x, ys)
     }
 
-    pub fn interact(&self, ui: &mut Ui, rect: Rect, view: &mut View) -> Response {
+    pub fn interact(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        view: &mut View,
+        hover_readings: bool,
+    ) -> Response {
         let body = area(rect);
         let id = ui.id().with(("graph", self.chart));
         if body.width() < 8. || body.height() < 8. {
@@ -478,17 +558,23 @@ impl Graph<'_> {
                 )
             });
         }
-        self.handle_input(ui, &resp, body, view);
+        self.handle_input(ui, &resp, body, view, hover_readings);
         resp
     }
 
-    fn handle_input(&self, ui: &Ui, resp: &Response, body: Rect, view: &mut View) {
+    fn handle_input(
+        &self,
+        ui: &Ui,
+        resp: &Response,
+        body: Rect,
+        view: &mut View,
+        hover_readings: bool,
+    ) {
         let motion = view.motion(resp, self.chart, body, self.dual);
         if motion.is_none() && double_click_here(resp) {
             view.reset();
             return;
         }
-        let (x, ys) = self.axes(view, body);
         let (pointer, wheel, shift) = ui.input(|i| {
             (
                 i.pointer.hover_pos(),
@@ -525,17 +611,35 @@ impl Graph<'_> {
                 Hit::Time => CursorIcon::ResizeHorizontal,
                 Hit::Value(_) => CursorIcon::ResizeVertical,
                 Hit::Body if shift => CursorIcon::Grab,
-                Hit::Body => CursorIcon::Crosshair,
+                Hit::Body if hover_readings => CursorIcon::Crosshair,
+                Hit::Body => CursorIcon::Default,
             };
             ui.ctx().set_cursor_icon(cursor);
         }
-        if resp.hovered() && on_body && motion.is_none() && view.drag.is_none() {
-            let second = x.at(u).round().max(0.) as u64;
-            view.hover = Some(second);
+        if (hover_readings || resp.clicked())
+            && resp.hovered()
+            && on_body
+            && motion.is_none()
+            && view.drag.is_none()
+        {
+            let second = view
+                .x
+                .unwrap_or_else(|| Span::auto(self.data))
+                .at(u)
+                .round()
+                .max(0.) as u64;
+            if hover_readings {
+                view.hover = Some(second);
+            }
             if resp.clicked() && second < self.data.end() {
                 view.select = Some(second);
             }
         }
+        // Plain pointer motion never needs a second extrema scan for input.
+        if motion.is_none() && !zoom {
+            return;
+        }
+        let (x, ys) = self.axes(view, body);
         if let Some(m) = motion
             && m.released
             && m.drag.kind == DragKind::Select
@@ -847,6 +951,9 @@ impl Graph<'_> {
         start: &str,
         events: &[experiment::Event],
     ) {
+        if view.hover.is_none() && view.box_start.is_none() {
+            return;
+        }
         let body = area(rect);
         let Some(p) = ui.input(|i| i.pointer.hover_pos()) else {
             return;

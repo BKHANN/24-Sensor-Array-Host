@@ -1,6 +1,6 @@
 //! The editor can hold incomplete steps. Only a checked, immutable plan crosses
 //! the coordinator boundary. Labels are opaque; target numbers identify devices.
-use devices::mfc::{AddressMap, Input, Limits, TargetError, reference_frame};
+use devices::mfc::{AddressMap, Input, Limits, TargetError, set_flow_frame};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -74,7 +74,7 @@ impl Meter {
             };
             format!("MFC{} {msg}", self.id)
         })?;
-        reference_frame(self.address, t.code).map_err(|_| format!("MFC{} 编码无效", self.id))?;
+        set_flow_frame(self.address, t.code).map_err(|_| format!("MFC{} 编码无效", self.id))?;
         Ok(Setpoint {
             id: self.id,
             address: self.address,
@@ -88,7 +88,7 @@ impl Meter {
 pub fn check_addresses(meters: &[Meter]) -> Result<(), String> {
     use devices::mfc::MapError::*;
     AddressMap::new(
-        38,
+        devices::mfc::FIRST_ADDRESS,
         &meters
             .iter()
             .map(|m| (m.id, Some(m.address)))
@@ -101,6 +101,9 @@ pub fn check_addresses(meters: &[Meter]) -> Result<(), String> {
             first,
             second,
         } => format!("地址 {address} 冲突，MFC{first} 与 MFC{second}"),
+        InvalidAddress(id, address) => {
+            format!("MFC{id} 地址 {address} 无效，红色流量计地址应为 33–39")
+        }
         DuplicateChannel(id) => format!("重复配置 MFC{id}"),
         _ => "通道编号应从 1 开始".into(),
     })
@@ -177,6 +180,22 @@ impl Plan {
         let mut row = String::from("Time,elapsed-s,Step,Label");
         for m in &self.meters {
             write!(row, ",MFC{}_pct,MFC{}_sccm", m.id, m.id).unwrap();
+        }
+        row
+    }
+    /// Format 2 appends observations after the entire original target block.
+    pub fn measured_header(&self) -> String {
+        let mut row = self.header();
+        for m in &self.meters {
+            for suffix in [
+                "actual_pct",
+                "actual_sccm",
+                "pressure_kPa",
+                "valve_pct",
+                "temperature_C",
+            ] {
+                write!(row, ",MFC{}_{suffix}", m.id).unwrap();
+            }
         }
         row
     }
@@ -335,8 +354,8 @@ impl Draft {
             .count
             .parse::<usize>()
             .ok()
-            .filter(|v| *v > 0 && *v <= 256)
-            .ok_or("第 1 行 MFC_number 应为 1–256 的整数")?;
+            .filter(|v| *v > 0 && *v <= devices::mfc::MAX_METERS)
+            .ok_or("第 1 行 MFC_number 应为 1–7 的整数")?;
         if self
             .steps
             .last()
@@ -444,7 +463,7 @@ mod tests {
 
     const TWO: &str = "MFC_number, 2\n0, Custom, label\nTime(s),60\nMFC1,012.34500\nMFC6,050.00\nend, Finish\nTime(s),1\nMFC6,000.00\nMFC1,010.00\n";
     fn meters() -> [Meter; 2] {
-        [Meter::new(1, 38), Meter::new(6, 43)]
+        [Meter::new(1, 33), Meter::new(6, 38)]
     }
 
     #[test]
@@ -458,8 +477,8 @@ mod tests {
         assert!(plan.current(61).1 && plan.current(62).1);
         assert_eq!(plan.current(59).0.targets[0].percent, "12.34500");
         assert_eq!(plan.current(59).0.targets[0].sccm, 24.69);
-        assert_eq!(plan.finish().targets[0].address, 38);
-        assert_eq!(plan.finish().targets[1].address, 43);
+        assert_eq!(plan.finish().targets[0].address, 33);
+        assert_eq!(plan.finish().targets[1].address, 38);
         assert_eq!(plan.finish().targets[0].sccm, 20.);
         assert_eq!(
             plan.header(),
@@ -498,7 +517,7 @@ mod tests {
         }
         let d = Draft::parse(TWO).unwrap();
         let mut duplicate = meters();
-        duplicate[1].address = 38;
+        duplicate[1].address = 33;
         assert!(d.compile(&duplicate, 0).unwrap_err().contains("冲突"));
         assert!(
             d.compile(&meters()[..1], 0)
@@ -509,7 +528,7 @@ mod tests {
     }
     #[test]
     fn decimal_endpoints_do_not_round_a_larger_input_into_range() {
-        let mut m = Meter::new(6, 43);
+        let mut m = Meter::new(6, 38);
         m.limit = 150.;
         for (n, sccm) in [("150.00000", false), ("300", true)] {
             assert_eq!(m.parse_target(n, sccm).unwrap().code, 65535);

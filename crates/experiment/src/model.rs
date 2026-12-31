@@ -192,6 +192,7 @@ impl Frontier {
 pub struct Row {
     pub sec: u64,
     pub readings: Vec<Option<Sample>>,
+    pub gas: std::collections::BTreeMap<u32, devices::mfc::Reading>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -360,7 +361,12 @@ impl Meta {
             .map(|g| (g.file.clone(), g.header()))
             .collect::<Vec<_>>();
         if let Some(p) = &self.plan {
-            tables.push(("mfc.csv".into(), p.header()))
+            let header = if self.format == 2 {
+                p.measured_header()
+            } else {
+                p.header()
+            };
+            tables.push(("mfc.csv".into(), header))
         }
         tables
     }

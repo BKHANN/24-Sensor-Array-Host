@@ -9,5 +9,5 @@ mod io;
 pub mod platform;
 pub mod replay;
 pub use engine::{Action, Engine, Notice, Operation};
-pub use io::Batch;
+pub use io::{Batch, Measurement, Service, ServiceData, ServiceResult};
 pub mod alarms;

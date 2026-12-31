@@ -1,5 +1,6 @@
 use super::*;
-use devices::mfc::Input;
+mod meter;
+use devices::mfc::{FIRST_ADDRESS, Input, LAST_ADDRESS, MAX_METERS};
 use experiment::{
     Batch, Delivery,
     script::{Meter, check_addresses},
@@ -24,6 +25,8 @@ pub(super) struct Row {
     pub delivery: Option<Delivery>,
     batch: Option<Batch>,
     last_sent: Option<(u8, String, String)>,
+    measured: Option<Result<devices::mfc::Reading, String>>,
+    observed_at: String,
 }
 impl Row {
     fn empty() -> Self {
@@ -62,6 +65,16 @@ impl Row {
         self.edit = EditState::Unsent
     }
 }
+fn check_local_meters(meters: &[Meter]) -> Result<(), String> {
+    check_addresses(meters)?;
+    if let Some(m) = meters
+        .iter()
+        .find(|m| !m.full_scale.is_finite() || m.full_scale <= 0.)
+    {
+        return Err(format!("MFC{} 的额定满量程必须大于 0", m.id));
+    }
+    Ok(())
+}
 fn source(batch: Batch) -> String {
     match batch {
         Batch::Manual => "手动".into(),
@@ -72,6 +85,9 @@ fn source(batch: Batch) -> String {
 impl Row {
     fn modified(&self) -> bool {
         self.edit != EditState::Clean
+    }
+    pub(super) fn has_reading(&self) -> bool {
+        matches!(self.measured, Some(Ok(_)))
     }
     fn draft_note(&self, id: u32) -> Option<String> {
         if self.delivery.is_none() || self.input() == Input::Missing {
@@ -160,8 +176,15 @@ pub(super) struct Panel {
     pub rows: Vec<Row>,
     pub configuring: bool,
     pub busy: bool,
+    pub probing: bool,
+    pub monitoring: bool,
+    pub servicing: bool,
+    show_details: bool,
+    last_probe: Option<Instant>,
+    device: meter::DevicePanel,
     problem: String,
     first: u8,
+    rebuild_addresses: bool,
     count: usize,
 }
 impl Panel {
@@ -169,16 +192,28 @@ impl Panel {
         Self {
             rows: config.meters.iter().map(|_| Row::empty()).collect(),
             busy: false,
+            probing: false,
+            monitoring: false,
+            servicing: false,
+            show_details: false,
+            last_probe: None,
+            device: Default::default(),
             configuring: false,
             problem: String::new(),
             first: config.first,
+            rebuild_addresses: false,
             count: config.meters.len(),
         }
     }
     pub fn reset_status(&mut self) {
         for row in &mut self.rows {
             row.reset_receipt();
+            row.measured = None;
         }
+        self.probing = false;
+        self.monitoring = false;
+        self.servicing = false;
+        self.device = Default::default();
         self.busy = false
     }
     pub fn finish_manual(&mut self) {
@@ -188,6 +223,10 @@ impl Panel {
         }
     }
     pub fn begin_plan(&mut self, plan: &experiment::script::Plan) {
+        self.monitoring = false;
+        for row in &mut self.rows {
+            row.measured = None;
+        }
         for meter in &plan.meters {
             if let Some(row) = self.rows.get_mut(meter.id.saturating_sub(1) as usize) {
                 row.reset_receipt();
@@ -212,6 +251,9 @@ impl Panel {
                 }
             }
             r.batch = Some(batch);
+            if d.sent_at.is_some() {
+                r.measured = None;
+            }
             r.delivery = Some(d)
         }
     }
@@ -281,7 +323,7 @@ impl Studio {
         let s = self.skin;
         let linked = self.live.linked();
         let edit = !linked && !self.live.pending && !self.live.stopping && !self.gas.busy;
-        let configure = edit && !self.live.busy();
+        let configure = edit && !self.live.busy() && !self.gas.probing;
         let can_send = edit && !self.gas.configuring && self.open[1].is_some();
         let editing = configure && self.gas.configuring;
         let width = ui.available_width();
@@ -345,7 +387,7 @@ impl Studio {
                 )
                 .clicked()
                 {
-                    let result = check_addresses(&self.meters());
+                    let result = check_local_meters(&self.meters());
                     if editing && let Err(e) = result {
                         self.gas.problem = e;
                     } else {
@@ -355,6 +397,7 @@ impl Studio {
                 }
                 if s.button(ui, "设备数量与地址", configure).clicked() {
                     self.gas.first = self.config.first;
+                    self.gas.rebuild_addresses = false;
                     self.gas.count = self.config.meters.len();
                     self.dialog = Some(Dialog::Addresses)
                 }
@@ -365,13 +408,14 @@ impl Studio {
                 "只读 · 目标取自本次脚本，结束步骤沿用启动时确认的版本。手动目标不会覆盖脚本。",
             ));
         }
-        let issues = check_addresses(&self.meters()).err();
+        let issues = check_local_meters(&self.meters()).err();
         if let Some(ref e) = issues {
             ui.colored_label(s.bad, e);
         }
         if !self.gas.problem.is_empty() {
             ui.colored_label(s.bad, &self.gas.problem);
         }
+        self.meter_tools(ui, issues.is_none() && !editing);
         ui.add_space(5.);
         let step = self.live.plan().filter(|_| linked).map(|p| {
             let index = p.index(self.live.elapsed());
@@ -383,7 +427,7 @@ impl Studio {
         });
         let gap = if compact { 4. } else { 8. };
         let pad = if compact { 8 } else { 14 };
-        let mut widths = [55., 90., 58., 72., 65., 78., 87., 43., 126., 99., 86.];
+        let mut widths = [55., 80., 52., 70., 62., 75., 87., 89., 115., 90., 86.];
         let free =
             (width - (2 * pad) as f32 - 20. - gap * 10. - widths.iter().sum::<f32>()).max(0.);
         for (i, w) in widths.iter_mut().enumerate() {
@@ -416,7 +460,7 @@ impl Studio {
                     "上限 %",
                     if linked { "脚本 %" } else { "手动 %" },
                     "目标 sccm",
-                    "实测",
+                    "实测 sccm",
                     "最近指令",
                     "指令应答",
                     "操作",
@@ -455,8 +499,12 @@ impl Studio {
                                     );
                                     ui.add_sized(
                                         [widths[2], s.height()],
-                                        DragValue::new(&mut cfg.address).speed(0.1),
-                                    );
+                                        DragValue::new(&mut cfg.address)
+                                            .range(FIRST_ADDRESS..=LAST_ADDRESS)
+                                            .clamp_existing_to_range(false)
+                                            .speed(0.1),
+                                    )
+                                    .on_hover_text("十进制地址 33–39，对应设备号 1–7");
                                     ui.add_sized(
                                         [widths[3], s.height()],
                                         DragValue::new(&mut cfg.full_scale)
@@ -480,6 +528,7 @@ impl Studio {
                                 if old != (cfg.address, cfg.full_scale, r.limit) {
                                     changed = true;
                                     r.reset_receipt();
+                                    r.measured = None;
                                     if r.input() != Input::Missing {
                                         r.update(&meter)
                                     }
@@ -529,7 +578,7 @@ impl Studio {
                                         }
                                     });
                                 }
-                                label(ui, "—", 7);
+                                r.measured_cell(ui, s, widths[7], cfg.full_scale);
                                 let current = target.and(step.map(|(batch, _)| batch));
                                 let (command, text, c, detail) =
                                     r.status(s, current, linked, cfg.address);
@@ -555,6 +604,9 @@ impl Studio {
                                     send = Some(vec![i]);
                                 }
                             });
+                            if self.gas.show_details && r.measured.is_some() {
+                                r.details(ui, s, cfg.full_scale);
+                            }
                             if !linked && let Some(note) = r.draft_note(cfg.id) {
                                 ui.label(s.sub(note).color(s.warn));
                             }
@@ -582,21 +634,44 @@ impl Studio {
         let s = self.skin;
         ui.horizontal(|ui| {
             ui.label("设备数量");
-            ui.add(DragValue::new(&mut self.gas.count).range(1..=256));
+            ui.add(
+                DragValue::new(&mut self.gas.count)
+                    .range(1..=MAX_METERS)
+                    .clamp_existing_to_range(false),
+            );
         });
         ui.horizontal(|ui| {
             ui.label("首地址（十进制）");
-            ui.add(DragValue::new(&mut self.gas.first));
+            ui.add(
+                DragValue::new(&mut self.gas.first)
+                    .range(FIRST_ADDRESS..=LAST_ADDRESS)
+                    .clamp_existing_to_range(false),
+            );
+            if s.button(ui, "默认地址", true).clicked() {
+                self.gas.first = FIRST_ADDRESS;
+                self.gas.rebuild_addresses = true;
+            }
         });
         let n = self.gas.count;
         let first = self.gas.first;
-        let valid = n + first as usize <= 256;
+        let valid = (1..=MAX_METERS).contains(&n)
+            && first >= FIRST_ADDRESS
+            && n + first as usize <= LAST_ADDRESS as usize + 1;
         if !valid {
-            ui.colored_label(s.bad, "连续地址超过 255，请减少设备数或调整首地址。");
+            ui.colored_label(
+                s.bad,
+                "红色流量计仅支持 33–39（0x21–0x27），请核对数量和首地址。",
+            );
         }
-        ui.label(s.sub(
-            "调整首地址会按原 MFC 编号重新生成地址。首地址不变时，已单独修改的地址保持原值。",
-        ));
+        let rebuild = self.gas.rebuild_addresses || first != self.config.first;
+        if rebuild && valid {
+            ui.colored_label(
+                s.warn,
+                format!("应用后将从 {first} 开始按编号连续分配，替换自定义地址。"),
+            );
+        } else {
+            ui.label(s.sub("保留已有地址。更改首地址或选择默认地址可重新连续分配。"));
+        }
         if n < self.config.meters.len() {
             ui.colored_label(s.warn, "缩减数量将移除末尾设备的配置与未发送目标。");
         }
@@ -615,13 +690,14 @@ impl Studio {
                         .push(config::MeterConfig::new(i as u32 + 1, first + i as u8));
                     self.gas.rows.push(Row::empty());
                 }
-                if first != self.config.first {
+                if rebuild {
                     for (i, m) in self.config.meters.iter_mut().enumerate() {
                         m.address = first + i as u8
                     }
                     self.config.first = first;
                 }
                 self.gas.reset_status();
+                self.gas.problem.clear();
                 self.dialog = None
             }
         });
@@ -694,7 +770,7 @@ mod tests {
         }
         let m = app.meters();
         assert_eq!(m.len(), 6);
-        assert_eq!(m[5].address, 43);
+        assert_eq!(m[5].address, 38);
         let row = &mut app.gas.rows[0];
         row.pct = "12".into();
         row.update(&m[0]);

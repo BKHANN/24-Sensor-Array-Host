@@ -1,4 +1,7 @@
-//! Offline MFC address resolution, requested flow, reference encoding and ACK attribution.
+//! Red MFC addresses, setpoint conversion, wire protocol and ACK attribution.
+
+mod red;
+pub use red::*;
 
 use std::collections::BTreeMap;
 
@@ -11,6 +14,7 @@ pub enum MapError {
     MissingChannel(u32),
     DuplicateChannel(u32),
     AddressOverflow(u32),
+    InvalidAddress(u32, u8),
     Conflict {
         address: u8,
         first: u32,
@@ -28,6 +32,9 @@ impl AddressMap {
             let address = override_address
                 .or_else(|| first_address.checked_add(u8::try_from(offset).ok()?))
                 .ok_or(MapError::AddressOverflow(channel))?;
+            if !(FIRST_ADDRESS..=LAST_ADDRESS).contains(&address) {
+                return Err(MapError::InvalidAddress(channel, address));
+            }
             if addresses.insert(channel, address).is_some() {
                 return Err(MapError::DuplicateChannel(channel));
             }
@@ -89,6 +96,7 @@ pub enum TargetError {
     InvalidTarget,
     AboveLimit,
     InvalidCode(u16),
+    InvalidAddress(u8),
 }
 
 const ZERO_CODE: u16 = 16_384;
@@ -161,18 +169,6 @@ impl Limits {
     }
 }
 
-/// Offline reproduction of MFC_script.py. Its only example used address 38.
-/// The reference checksum is unchanged for other addresses. Multi-address operation
-/// and the response to the maximum code have not been verified on hardware.
-pub fn reference_frame(address: u8, code: u16) -> Result<[u8; 9], TargetError> {
-    let delta = code
-        .checked_sub(ZERO_CODE)
-        .ok_or(TargetError::InvalidCode(code))?;
-    let checksum = ((214 + delta + delta / 256) % 256) as u8;
-    let [low, high] = code.to_le_bytes();
-    Ok([address, 0x02, 0x80, 0x03, 0x6a, low, high, 0, checksum])
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ack {
     Confirmed(u8),
@@ -228,12 +224,12 @@ mod tests {
 
     #[test]
     fn addresses_follow_original_numbers_and_explicit_overrides() {
-        let map = AddressMap::new(38, &[(6, None), (1, None)]).unwrap();
-        assert_eq!(map.address(1), Ok(38));
-        assert_eq!(map.address(6), Ok(43));
+        let map = AddressMap::new(33, &[(6, None), (1, None)]).unwrap();
+        assert_eq!(map.address(1), Ok(33));
+        assert_eq!(map.address(6), Ok(38));
         assert_eq!(map.address(2), Err(MapError::MissingChannel(2)));
-        let map = AddressMap::new(38, &[(1, None), (6, Some(51))]).unwrap();
-        assert_eq!(map.address(6), Ok(51));
+        let map = AddressMap::new(33, &[(1, None), (6, Some(39))]).unwrap();
+        assert_eq!(map.address(6), Ok(39));
     }
 
     #[test]
@@ -247,13 +243,13 @@ mod tests {
             Err(MapError::AddressOverflow(2))
         );
         assert_eq!(
-            AddressMap::new(38, &[(6, None), (6, Some(51))]),
+            AddressMap::new(33, &[(6, None), (6, Some(39))]),
             Err(MapError::DuplicateChannel(6))
         );
         assert_eq!(
-            AddressMap::new(38, &[(1, Some(43)), (6, None)]),
+            AddressMap::new(33, &[(1, Some(38)), (6, None)]),
             Err(MapError::Conflict {
-                address: 43,
+                address: 38,
                 first: 1,
                 second: 6
             })
@@ -357,16 +353,16 @@ mod tests {
     }
 
     #[test]
-    fn offline_reference_frames_use_little_endian_codes() {
+    fn flow_writes_use_little_endian_codes() {
         assert_eq!(
-            reference_frame(38, 20_316),
-            Ok([38, 2, 128, 3, 106, 92, 79, 0, 65])
+            set_flow_frame(38, 20_316),
+            Ok([38, 2, 129, 5, 105, 1, 164, 92, 79, 0, 65])
         );
         assert_eq!(
-            reference_frame(38, 65_535),
-            Ok([38, 2, 128, 3, 106, 255, 255, 0, 148])
+            set_flow_frame(38, 65_535),
+            Ok([38, 2, 129, 5, 105, 1, 164, 255, 255, 0, 148])
         );
-        assert_eq!(reference_frame(38, 0), Err(TargetError::InvalidCode(0)));
+        assert_eq!(set_flow_frame(38, 0), Err(TargetError::InvalidCode(0)));
     }
 
     #[test]

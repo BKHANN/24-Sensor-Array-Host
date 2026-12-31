@@ -184,6 +184,88 @@ fn axes_lock_on_press_and_zoom_about_pointer() {
 }
 
 #[test]
+fn reset_to_protocol_addresses_is_explicit_even_if_first_address_is_already_33() {
+    let mut t = Screen::new();
+    t.app.config.meters[1].address = 39;
+    t.app.config.meters[1].full_scale = 752.;
+    t.hit("流量计控制");
+    t.hit("设备数量与地址");
+    t.hit("默认地址");
+    t.hit("取消");
+    assert_eq!(t.app.meters()[1].address, 39);
+    t.hit("设备数量与地址");
+    t.hit("应用配置");
+    assert_eq!(t.app.meters()[1].address, 39);
+    t.hit("设备数量与地址");
+    t.hit("默认地址");
+    t.hit("应用配置");
+    assert_eq!(t.app.meters()[1].address, 34);
+    assert_eq!(t.app.meters()[1].full_scale, 752.);
+}
+
+#[test]
+fn idle_chart_refreshes_after_sampling_switching_recordings_and_rescaling() {
+    fn series(offset: f64) -> Traces {
+        let mut t = Traces::new(32, 500_000);
+        for i in 0..400 {
+            t.append(Some(&[15. + (offset + i as f64 * 0.04).sin(); 32]));
+        }
+        t
+    }
+    fn path(t: &mut Screen) -> Vec<Pos2> {
+        let frame = t.frame(vec![]);
+        frame
+            .shapes
+            .into_iter()
+            .find_map(|item| match item.shape {
+                Shape::Path(p) if p.points.len() > 95 => Some(p.points),
+                _ => None,
+            })
+            .expect("visible curve")
+    }
+    let mut t = Screen::new();
+    t.app.charts.curves.on = ["data1".into()].into_iter().collect();
+    t.app.live.data[0] = series(0.);
+    t.settle();
+    let initial = path(&mut t);
+    let p = t.app.charts.view.plot.unwrap().center();
+    t.frame(vec![Event::PointerMoved(p)]);
+    assert!(path(&mut t) == initial);
+    t.app.live.data[0] = series(1.);
+    let other = path(&mut t);
+    assert!(other != initial);
+    t.app.live.data[0].append(Some(&[100.; 32]));
+    let appended = path(&mut t);
+    assert!(appended != other);
+    t.app.charts.view.x = Some(plot::Span(5., 297.));
+    assert!(path(&mut t) != appended);
+}
+
+#[test]
+fn hover_toggle_keeps_click_navigation_and_is_shared_with_settings() {
+    let mut t = Screen::new();
+    let p = t.app.charts.view.plot.unwrap().center();
+    t.frame(vec![Event::PointerMoved(p)]);
+    assert_eq!(t.app.charts.view.hover, None);
+    t.click(p);
+    let sel = t.app.charts.view.select.unwrap();
+    t.graph_command("鼠标悬停读数");
+    let q = p + vec2(30., 10.);
+    t.frame(vec![Event::PointerMoved(q)]);
+    assert!(t.app.charts.view.hover.is_some_and(|v| v > sel));
+    assert_eq!(t.app.charts.view.select, Some(sel));
+    t.restart();
+    assert!(t.app.config.hover_readings);
+    t.hit("设置");
+    t.hit("曲线显示");
+    t.hit("鼠标悬停读数");
+    assert!(!t.app.config.hover_readings);
+    t.hit("实验总览");
+    t.frame(vec![Event::PointerMoved(q)]);
+    assert_eq!(t.app.charts.view.hover, None);
+}
+
+#[test]
 fn chart_menu_only_opens_on_secondary_click_and_follow_has_no_badge() {
     let mut t = Screen::new();
     let upper = t.app.charts.view.plot.unwrap();
@@ -358,6 +440,44 @@ fn six_meter_preview(name: String) -> Screen {
     }
     assert!(t.find("12.75%").is_some());
     t
+}
+
+#[test]
+fn red_meter_range_requires_separate_confirmation_and_matching_readback() {
+    let mut t = Screen::new();
+    t.connect();
+    t.hit("流量计控制");
+    t.hit("读取实测");
+    t.wait(|a| !a.gas.probing && a.gas.rows.iter().all(flow::Row::has_reading));
+    t.hit("实测详情");
+    assert!(t.contains("气路温度 28.63") && t.contains("入口压力"));
+    t.hit("状态与量程…");
+    t.hit("查询状态");
+    t.wait(|a| !a.gas.servicing);
+    assert!(t.contains("4037") && t.contains("0ABC"));
+    t.hit("查询量程");
+    t.wait(|a| !a.gas.servicing);
+    assert!(t.contains("1,200,B"));
+    t.hit("正整数");
+    t.frame(vec![Event::Text("100".into())]);
+    t.hit("写入量程…");
+    assert!(t.app.dialog == Some(Dialog::ConfirmRange));
+    assert!(t.contains("0x21"));
+    t.hit("取消");
+    t.hit("查询量程");
+    t.wait(|a| !a.gas.servicing);
+    assert!(t.contains("1,200,B"));
+    t.hit("写入量程…");
+    t.hit("确认写入设备");
+    t.wait(|a| !a.gas.servicing);
+    assert!(t.contains("1,100,B"));
+    assert_eq!(t.app.meters()[0].full_scale, 100.);
+    assert_eq!(t.app.meters()[1].full_scale, 200.);
+    t.hit("关闭");
+    t.hit("每秒监测");
+    t.wait(|a| a.gas.rows.iter().all(flow::Row::has_reading));
+    t.hit("实验总览");
+    assert!(!t.app.gas.monitoring);
 }
 
 #[test]
@@ -681,7 +801,7 @@ fn workstation_demo_from_manual_draft_through_final_receipts() {
             .iter()
             .map(|d| (d.address, d.status))
             .collect::<Vec<_>>(),
-        [(38, Receipt::Confirmed), (43, Receipt::Confirmed)]
+        [(33, Receipt::Confirmed), (38, Receipt::Confirmed)]
     );
     let dir = t.app.live.dir.clone();
     for file in ["sensor.csv", "heating.csv", "mfc.csv"] {

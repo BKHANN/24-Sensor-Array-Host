@@ -35,9 +35,9 @@ fn both_ports_progress_independently_with_a_common_deadline() {
     let token = session.token();
     let primary = ManualClock::default();
     let secondary = ManualClock::default();
-    let map = mfc::AddressMap::new(38, &[(1, None), (6, None)]).unwrap();
+    let map = mfc::AddressMap::new(33, &[(1, None), (6, None)]).unwrap();
     let code = Limits::default().encode(Input::Percent(12.0)).unwrap().code;
-    let gas = mfc::reference_frame(map.address(6).unwrap(), code).unwrap();
+    let gas = mfc::set_flow_frame(map.address(6).unwrap(), code).unwrap();
     let mut bus = ScriptedPort::new(secondary.clone(), [Exchange::expect(gas)]);
     let port = ScriptedPort::new(
         primary.clone(),
@@ -76,7 +76,7 @@ fn both_ports_progress_independently_with_a_common_deadline() {
     assert_eq!(port.writes()[1].at, ms(45));
     assert_eq!(primary.now(), ms(106));
     assert_eq!(secondary.now(), SECOND);
-    assert_eq!(bus.writes()[0].bytes[0], 43);
+    assert_eq!(bus.writes()[0].bytes[0], 38);
     assert_eq!(bus.writes().len(), 1);
 }
 
@@ -214,8 +214,8 @@ fn same_second_retry_through_a_boxed_connection_does_not_clear_late_guard() {
 fn split_ack_after_timeout_cannot_be_claimed_by_another_meter() {
     let clock = ManualClock::default();
     let mut ack = AckTracker::default();
-    let a = mfc::reference_frame(38, 16384).unwrap();
-    let b = mfc::reference_frame(43, 49152).unwrap();
+    let a = mfc::set_flow_frame(33, 16384).unwrap();
+    let b = mfc::set_flow_frame(38, 49152).unwrap();
     let mut bus = ScriptedPort::new(
         clock.clone(),
         [
@@ -225,18 +225,54 @@ fn split_ack_after_timeout_cannot_be_claimed_by_another_meter() {
             Exchange::expect(b),
         ],
     );
-    ack.begin(38).unwrap();
+    ack.begin(33).unwrap();
     assert_eq!(
         transact(&mut bus, &clock, ms(50), &a, Framing::Fixed(2), || false)
             .unwrap_err()
             .kind(),
         ErrorKind::TimedOut
     );
-    assert_eq!(ack.timeout(), Some(38));
-    ack.begin(43).unwrap();
+    assert_eq!(ack.timeout(), Some(33));
+    ack.begin(38).unwrap();
     let bytes = transact(&mut bus, &clock, ms(110), &b, Framing::Fixed(2), || false).unwrap();
     assert_eq!(ack.receive(&bytes), Ack::Unattributed);
-    assert_eq!(ack.timeout(), Some(43));
+    assert_eq!(ack.timeout(), Some(38));
+}
+
+#[test]
+fn length_byte_can_straddle_reads_and_single_byte_nak_is_diagnostic() {
+    let clock = ManualClock::default();
+    let req = mfc::Query::Information.frame(38).unwrap();
+    let ok = [
+        6, 0, 2, 0x80, 11, 0x6a, 1, 0xaa, 0xce, 0x4c, 0x4c, 0x11, 0x7d, 0x30, 0x2f, 0x0b, 0, 0,
+    ];
+    let set = mfc::set_flow_frame(38, 0xc000).unwrap();
+    let mut port = ScriptedPort::new(
+        clock.clone(),
+        [
+            Exchange::expect(&req)
+                .reply_after(ms(1), &ok[..4])
+                .reply_after(ms(2), &ok[4..5])
+                .reply_after(ms(3), &ok[5..]),
+            Exchange::expect(&req).reply_after(ms(1), [ok.as_slice(), &[6]].concat()),
+            Exchange::expect(set).reply_after(ms(1), [0x16]),
+        ],
+    );
+    let raw = transact(&mut port, &clock, ms(100), &req, mfc::REPLY_FRAME, || false).unwrap();
+    assert_eq!(raw, ok);
+    assert!(mfc::decode_information(&raw).is_ok());
+    assert_eq!(
+        transact(&mut port, &clock, ms(100), &req, mfc::REPLY_FRAME, || false)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    let err = transact(&mut port, &clock, ms(180), &set, Framing::Fixed(2), || {
+        false
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
+    assert!(err.to_string().contains("0x16"));
 }
 
 #[test]

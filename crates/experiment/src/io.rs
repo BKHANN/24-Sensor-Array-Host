@@ -1,5 +1,6 @@
 //! Commands are serialized per physical port. The emergency signal bypasses
 //! both queues. An ordinary write is never retried by a generic transport.
+mod red;
 use crate::{Delivery, Event, Heat, Receipt, Row, platform, script::Setpoint, stamp};
 use capture::{
     Connection,
@@ -9,8 +10,10 @@ use capture::{
 use crossbeam_channel::{Receiver, Sender};
 use devices::{
     Device, Framing,
-    mfc::{Ack, AckTracker, reference_frame},
+    mfc::{Ack, AckTracker, set_flow_frame},
 };
+pub(crate) use red::{BusRequest, Scan};
+pub use red::{Measurement, Service, ServiceData, ServiceResult};
 use serde_json::json;
 use std::{
     io::ErrorKind,
@@ -132,6 +135,7 @@ impl Read<'_> {
             row: Row {
                 sec,
                 readings: vec![None; n],
+                gas: Default::default(),
             },
             started: false,
             events: vec![],
@@ -297,6 +301,12 @@ pub(crate) struct GasJob {
 }
 
 pub(crate) enum GasReply {
+    Readings {
+        sec: Option<u64>,
+        values: Vec<Measurement>,
+        broken: bool,
+    },
+    Serviced(ServiceResult, bool),
     Progress(Batch, Delivery),
     Log(Event),
     Done {
@@ -325,6 +335,7 @@ struct Bus<'a> {
     link: Link,
     sender: Sender<GasReply>,
     tracker: AckTracker,
+    uncertain: red::Uncertain,
     sim: bool,
     broken: bool,
 }
@@ -345,7 +356,7 @@ impl Bus<'_> {
                 while platform::suspended() && job.batch == Batch::Finish {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                let Ok(bytes) = reference_frame(t.address, t.code) else {
+                let Ok(bytes) = set_flow_frame(t.address, t.code) else {
                     result.message = "目标编码无效".into();
                     continue;
                 };
@@ -477,7 +488,7 @@ pub(crate) fn bus(
     link: Link,
     clock: Arc<dyn Clock>,
     sim: bool,
-    rx: Receiver<GasJob>,
+    rx: Receiver<BusRequest>,
     tx: Sender<GasReply>,
 ) {
     let mut bus = Bus {
@@ -485,11 +496,16 @@ pub(crate) fn bus(
         link,
         sender: tx,
         tracker: AckTracker::default(),
+        uncertain: Default::default(),
         sim,
         broken: false,
     };
     for job in rx {
-        bus.batch(job)
+        match job {
+            BusRequest::Write(job) => bus.batch(job),
+            BusRequest::Scan(job) => bus.scan(job),
+            BusRequest::Service { meter, op, gate } => bus.service(meter, op, gate),
+        }
     }
 }
 
@@ -508,14 +524,14 @@ mod tests {
     fn targets() -> Vec<Setpoint> {
         [1, 2, 6]
             .map(|id| {
-                Meter::new(id, 37 + id as u8)
+                Meter::new(id, 32 + id as u8)
                     .check(Input::Percent(12.))
                     .unwrap()
             })
             .to_vec()
     }
     fn ack(t: &Setpoint, reply: bool) -> Exchange {
-        let expect = Exchange::expect(reference_frame(t.address, t.code).unwrap());
+        let expect = Exchange::expect(set_flow_frame(t.address, t.code).unwrap());
         if reply {
             expect.reply_after(Duration::from_millis(2), [6, 6])
         } else {
@@ -537,6 +553,7 @@ mod tests {
             link: port,
             sender,
             tracker: Default::default(),
+            uncertain: Default::default(),
             sim,
             broken: false,
         };
@@ -590,7 +607,7 @@ mod tests {
                     .iter()
                     .map(|e| e.detail["target"]["address"].as_u64().unwrap())
                     .collect::<Vec<_>>(),
-                [38, 39, 43, 38, 43]
+                [33, 34, 38, 33, 38]
             );
             assert!(
                 events

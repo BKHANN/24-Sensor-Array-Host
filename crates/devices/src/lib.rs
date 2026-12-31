@@ -28,6 +28,12 @@ pub const MAX_FRAME: usize = 16 * 1024;
 pub enum Framing {
     Line,
     Fixed(usize),
+    /// One unsigned payload length at a fixed header offset. The total
+    /// includes the header, payload, terminator and checksum.
+    LengthByte {
+        index: usize,
+        overhead: usize,
+    },
 }
 
 /// Split one complete reply. Only a single comma at the very end is optional.

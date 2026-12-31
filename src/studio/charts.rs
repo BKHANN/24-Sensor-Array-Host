@@ -1,5 +1,5 @@
 use super::{
-    plot::{self, Drawing, Graph, View},
+    plot::{self, Graph, View},
     *,
 };
 
@@ -104,7 +104,14 @@ fn card(ui: &Ui, s: Skin, r: Rect) {
         .rect(r, 8, s.paper, stroke(1., s.grid), StrokeKind::Inside);
 }
 impl Charts {
-    fn context_menu(&mut self, graph: &Response, s: Skin, traces: &Traces, has_plan: bool) -> bool {
+    fn context_menu(
+        &mut self,
+        graph: &Response,
+        s: Skin,
+        traces: &Traces,
+        has_plan: bool,
+        hover_readings: &mut bool,
+    ) -> bool {
         let mut export = false;
         let menu = Popup::context_menu(graph).width(172.).show(|ui| {
             ui.set_min_width(152.);
@@ -131,8 +138,14 @@ impl Charts {
                 self.view.reset();
                 ui.close();
             }
+            ui.separator();
+            if ui
+                .checkbox(hover_readings, s.text("鼠标悬停读数", 13.))
+                .changed()
+            {
+                ui.close();
+            }
             if has_plan {
-                ui.separator();
                 ui.checkbox(&mut self.marks, s.text("显示步骤标记", 13.));
             }
             ui.separator();
@@ -266,7 +279,13 @@ impl Charts {
         });
     }
 
-    pub fn show(&mut self, ui: &mut Ui, s: Skin, source: ChartSource<'_>) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        s: Skin,
+        source: ChartSource<'_>,
+        hover_readings: &mut bool,
+    ) -> bool {
         let ChartSource {
             schema,
             data,
@@ -428,8 +447,8 @@ impl Charts {
             scenes.push((&env, lower_body))
         }
         for &(chart, r) in &scenes {
-            let resp = chart.interact(ui, r, &mut self.view);
-            export |= self.context_menu(&resp, s, t, plan.is_some());
+            let resp = chart.interact(ui, r, &mut self.view, *hover_readings);
+            export |= self.context_menu(&resp, s, t, plan.is_some(), hover_readings);
         }
         if Popup::is_any_open(ui.ctx()) {
             self.view.hover = None;
@@ -451,15 +470,13 @@ impl Charts {
                 });
         }
         for (chart, r) in scenes {
-            let mut d = Drawing::default();
             let mut v = self.view.clone();
             if v.focus
                 .is_some_and(|f| chart.pens.iter().all(|p| p.field != f))
             {
                 v.focus = None
             }
-            chart.paint(&mut d, s, r, &v, false);
-            d.draw(&ui.painter().with_clip_rect(r.expand(1.)));
+            chart.screen(&ui.painter().with_clip_rect(r.expand(1.)), s, r, &v);
             chart.overlay(ui, s, r, &v, start, events);
         }
         // Switch data, channel selection and units together on the next frame.

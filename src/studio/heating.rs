@@ -767,10 +767,8 @@ impl Studio {
             };
             let body = rect.shrink(5.);
             h.view.hover = None;
-            graph.interact(ui, body, &mut h.view);
-            let mut d = plot::Drawing::default();
-            graph.paint(&mut d, s, body, &h.view, false);
-            d.draw(&ui.painter().with_clip_rect(rect));
+            graph.interact(ui, body, &mut h.view, self.config.hover_readings);
+            graph.screen(&ui.painter().with_clip_rect(rect), s, body, &h.view);
             graph.overlay(
                 ui,
                 s,

@@ -223,13 +223,15 @@ fn meter_schedule(
     m: &Meta,
     plan: &experiment::script::Plan,
     current: &experiment::script::Step,
+    readings: &[Traces],
+    sec: u64,
 ) -> Option<u64> {
     let mut jump = None;
     let label = |ui: &mut Ui, w, align, text: RichText| {
         let full = text.text().to_owned();
         cell(ui, w, 24., align, Label::new(text).truncate()).on_hover_text(full);
     };
-    for meter in &plan.meters {
+    for (i, meter) in plan.meters.iter().enumerate() {
         let target = current.targets.iter().find(|t| t.id == meter.id);
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = 24.;
@@ -261,6 +263,20 @@ fn meter_schedule(
                 );
             }
         });
+        if let Some(data) = readings.get(i) {
+            if let [
+                Some(pct),
+                Some(flow),
+                Some(pressure),
+                Some(valve),
+                Some(temp),
+            ] = [0, 1, 2, 3, 4].map(|k| data.get(k, sec))
+            {
+                ui.label(s.sub(format!("实测 {pct:.2} %  ·  {flow:.2} sccm    入口压力 {pressure:.2} kPa    阀门开度 {valve:.2} %    气路温度 {temp:.2} °C")));
+            } else {
+                ui.label(s.sub("该秒实测缺失").color(s.warn));
+            }
+        }
     }
     ui.separator();
     ui.label(s.text("计划步骤与指令记录", 14.).strong());
@@ -605,9 +621,11 @@ impl Studio {
                     plan: m.plan.as_deref(),
                     events: &m.events,
                 };
-                export = d.charts.show(ui, s, source)
+                export = d
+                    .charts
+                    .show(ui, s, source, &mut self.config.hover_readings)
             }
-            2 => d.heat(ui, s),
+            2 => d.heat(ui, s, self.config.hover_readings),
             tab => {
                 let mut jump = None;
                 ScrollArea::vertical()
@@ -672,7 +690,15 @@ impl Studio {
                                             )
                                             .strong(),
                                         );
-                                        jump = meter_schedule(ui, s, m, plan, current);
+                                        jump = meter_schedule(
+                                            ui,
+                                            s,
+                                            m,
+                                            plan,
+                                            current,
+                                            &d.replay.gas,
+                                            sec,
+                                        );
                                         ui.separator();
                                         ui.label(s.text("实际指令与收尾", 14.).strong());
                                         let gas = m
@@ -713,7 +739,7 @@ impl Studio {
 }
 
 impl Detail {
-    fn heat(&mut self, ui: &mut Ui, s: Skin) {
+    fn heat(&mut self, ui: &mut Ui, s: Skin, hover_readings: bool) {
         let m = &self.replay.entry.info;
         let t = &self.replay.series[1];
         let sec = self.charts.view.select.or(m.frontier.last).unwrap_or(0);
@@ -776,10 +802,8 @@ impl Detail {
         ui.painter().rect_filled(rect, 8, s.paper);
         let view = &mut self.charts.view;
         view.hover = None;
-        graph.interact(ui, rect, view);
-        let mut scene = plot::Drawing::default();
-        graph.paint(&mut scene, s, rect, view, false);
-        scene.draw(ui.painter());
+        graph.interact(ui, rect, view, hover_readings);
+        graph.screen(ui.painter(), s, rect, view);
         graph.overlay(ui, s, rect, view, &m.started, &m.events);
         ScrollArea::vertical().show(ui, |ui| {
             Grid::new("adc")

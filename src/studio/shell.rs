@@ -110,7 +110,10 @@ impl Studio {
                                 plan: self.live.plan(),
                                 events: &self.live.events,
                             };
-                            if self.charts.show(ui, s, source) {
+                            if self
+                                .charts
+                                .show(ui, s, source, &mut self.config.hover_readings)
+                            {
                                 self.open_export(false)
                             }
                         }

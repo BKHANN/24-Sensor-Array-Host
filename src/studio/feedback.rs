@@ -121,7 +121,9 @@ impl Studio {
         }
     }
     pub(super) fn try_close(&mut self) {
-        if self.live.stopping {
+        if self.gas.servicing {
+            self.fail("请等待流量计操作完成并核对结果后再退出");
+        } else if self.live.stopping {
             self.exit_requested = true;
             self.dialog = Some(Dialog::ExitPending)
         } else if self.live.busy() {
@@ -189,6 +191,8 @@ impl Studio {
             Dialog::Replace => ("替换当前脚本", 452.),
             Dialog::Participants => ("新建配气脚本", 531.),
             Dialog::Addresses => ("设备数量与地址", 427.),
+            Dialog::Meter => ("设备状态与量程", 536.),
+            Dialog::ConfirmRange => ("确认写入设备量程", 492.),
             Dialog::Profile => ("选择设备型号", 495.),
         };
         let area = ctx.content_rect();
@@ -262,6 +266,7 @@ impl Studio {
             });
         if ctx.input(|i| i.key_pressed(Key::Escape))
             && !self.live.pending
+            && !self.gas.servicing
             && !matches!(dialog, Dialog::ExitPending | Dialog::Recover)
         {
             self.dialog = None;
@@ -293,6 +298,7 @@ impl Studio {
             Dialog::Start => self.start_dialog(ui),
             Dialog::Heat | Dialog::Limit | Dialog::Alerts => self.heat_dialog(ui, dialog),
             Dialog::Addresses => self.addresses(ui),
+            Dialog::Meter | Dialog::ConfirmRange => self.meter_dialog(ui, dialog),
             Dialog::Recover | Dialog::Replace | Dialog::Participants | Dialog::ExitDraft => {
                 self.script_prompt(ui, dialog)
             }

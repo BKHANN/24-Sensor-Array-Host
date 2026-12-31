@@ -79,7 +79,11 @@ pub fn transact_observed(
     mut cancelled: impl FnMut() -> bool,
     mut observe: impl FnMut(WriteStage),
 ) -> io::Result<Vec<u8>> {
-    if request.is_empty() || matches!(framing, Framing::Fixed(n) if !(1..=MAX_FRAME).contains(&n)) {
+    if request.is_empty()
+        || matches!(framing, Framing::Fixed(n) if !(1..=MAX_FRAME).contains(&n))
+        || matches!(framing, Framing::LengthByte { index, overhead }
+            if index >= overhead || overhead > MAX_FRAME - u8::MAX as usize)
+    {
         return Err(ErrorKind::InvalidInput.into());
     }
     let mut check = || {
@@ -99,6 +103,12 @@ pub fn transact_observed(
     observe(WriteStage::Written);
     match receive(link, clock, deadline, framing, cancelled)? {
         Reply::Frame(frame) if clock.now() < deadline => Ok(frame),
+        Reply::Timeout(partial) if framing == Framing::Fixed(2) && partial.len() == 1 => {
+            Err(io::Error::new(
+                ErrorKind::TimedOut,
+                format!("应答不完整，仅收到 0x{:02X}", partial[0]),
+            ))
+        }
         Reply::Frame(_) | Reply::Timeout(_) => Err(ErrorKind::TimedOut.into()),
         Reply::TooLong => Err(io::Error::new(ErrorKind::InvalidData, "回复超过长度上限")),
         Reply::Cancelled => Err(ErrorKind::Interrupted.into()),
@@ -281,6 +291,18 @@ fn receive(
         }
         let end = match framing {
             Framing::Line => bytes.iter().position(|&b| b == b'\n').map(|pos| pos + 1),
+            Framing::LengthByte { index, overhead } => {
+                let length = frame.get(index).or_else(|| bytes.get(index - frame.len()));
+                if let Some(&length) = length {
+                    let expected = overhead + usize::from(length);
+                    if frame.len() + bytes.len() > expected {
+                        return Err(io::Error::new(ErrorKind::InvalidData, "变长回复含多余字节"));
+                    }
+                    (frame.len() + bytes.len() == expected).then_some(bytes.len())
+                } else {
+                    None
+                }
+            }
             Framing::Fixed(n) => {
                 if bytes.len() + frame.len() > n {
                     return Err(io::Error::new(ErrorKind::InvalidData, "定长回复含多余字节"));

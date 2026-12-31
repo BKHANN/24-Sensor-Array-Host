@@ -47,6 +47,11 @@ impl Traces {
     pub fn end(&self) -> u64 {
         self.end
     }
+    /// Stable for an unchanged snapshot. A new recording or a copy-on-write
+    /// fork gets a distinct last block even when the sample count is equal.
+    pub fn revision(&self) -> (u64, u64) {
+        (self.blocks.back().map_or(0, |b| b.data.id()), self.end)
+    }
     pub fn len(&self) -> usize {
         (self.end - self.begin) as usize
     }
@@ -191,6 +196,23 @@ mod tests {
         assert!(lines[0].contains(&[4117., 200.]));
         assert_eq!(t.bounds(0, 0..9000), Some((0., 200.)));
     }
+    #[test]
+    fn revision_tracks_forks_replacements_and_gaps() {
+        let mut a = Traces::new(1, 3);
+        a.append(Some(&[1.]));
+        let mut b = a.clone();
+        assert_eq!(a.revision(), b.revision());
+        let prev = a.revision();
+        a.append(None);
+        b.append(Some(&[2.]));
+        assert_ne!(a.revision(), prev);
+        assert_ne!(a.revision(), b.revision());
+        let mut c = Traces::new(1, 3);
+        c.append(None);
+        c.append(None);
+        assert_ne!(a.revision(), c.revision());
+    }
+
     #[test]
     fn eviction_keeps_the_absolute_clock() {
         let mut t = Traces::new(1, 100);

@@ -1,7 +1,7 @@
 //! Exercise the system serial driver with two newly allocated PTYs only.
 //! Neither the serial device list nor physical ports are consulted.
 #![cfg(target_os = "macos")]
-use devices::mfc::{Input, reference_frame};
+use devices::mfc::{Input, set_flow_frame};
 use experiment::{
     Action, Engine, Heat, Notice, Outcome, Port, Recipe, Role, Start, replay,
     script::{Draft, Meter},
@@ -103,24 +103,45 @@ fn board(mut port: TTYPort, stop: Arc<AtomicBool>) -> thread::JoinHandle<Vec<(In
     })
 }
 
-fn gas(mut port: TTYPort, stop: Arc<AtomicBool>) -> thread::JoinHandle<Vec<[u8; 9]>> {
+fn gas(mut port: TTYPort, stop: Arc<AtomicBool>) -> thread::JoinHandle<Vec<Vec<u8>>> {
     thread::spawn(move || {
         let mut commands = vec![];
-        let mut frame = [0; 9];
-        let mut used = 0;
+        let mut frame = Vec::new();
+        let mut buf = [0u8; 64];
         while !stop.load(Ordering::Acquire) {
-            match port.read(&mut frame[used..]) {
+            let n = match port.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => used += n,
+                Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::TimedOut => continue,
                 Err(e) => panic!("gas read {e}"),
-            }
-            if used == 9 {
-                commands.push(frame);
-                used = 0;
-                port.write_all(&[6]).unwrap();
-                thread::sleep(Duration::from_millis(4));
-                port.write_all(&[6]).unwrap();
+            };
+            for &b in &buf[..n] {
+                frame.push(b);
+                if frame.len() < 4 || frame.len() != 6 + usize::from(frame[3]) {
+                    continue;
+                }
+                assert!(matches!(frame[0], 33 | 38));
+                let reply = if frame[2] == 0x81 {
+                    assert_eq!(&frame[1..7], &[2, 0x81, 5, 0x69, 1, 0xa4]);
+                    vec![6, 6]
+                } else {
+                    assert_eq!(&frame[1..], &[2, 0x80, 3, 0x6a, 1, 0xaa, 0, 0x9a]);
+                    // First meter replies with the supplied trace, the second
+                    // with 100% to exercise codes above the signed i16 limit.
+                    let mut bytes = vec![
+                        6, 0, 2, 0x80, 11, 0x6a, 1, 0xaa, 0xce, 0x4c, 0x4c, 0x11, 0x7d, 0x30, 0x2f,
+                        0x0b, 0, 0,
+                    ];
+                    if frame[0] == 38 {
+                        bytes[8..10].copy_from_slice(&[0, 0xc0]);
+                        bytes[17] = 0xa6;
+                    }
+                    bytes
+                };
+                commands.push(std::mem::take(&mut frame));
+                port.write_all(&reply[..1]).unwrap();
+                thread::sleep(Duration::from_millis(3));
+                port.write_all(&reply[1..]).unwrap();
             }
         }
         commands
@@ -157,7 +178,7 @@ fn run(regular: u64, extra: u64) {
         draft: Draft::parse(&text).unwrap(),
         source: "PTY.txt".into(),
         modified: false,
-        meters: vec![Meter::new(1, 38), Meter::new(6, 43)],
+        meters: vec![Meter::new(1, 33), Meter::new(6, 38)],
         extra,
     };
     let plan = recipe.plan().unwrap();
@@ -216,14 +237,25 @@ fn run(regular: u64, extra: u64) {
         .steps
         .iter()
         .flat_map(|s| s.targets.iter())
-        .map(|t| reference_frame(t.address, t.code).unwrap())
+        .map(|t| set_flow_frame(t.address, t.code).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(frames, expected);
-    assert_eq!(frames[0][0], 38);
-    assert_eq!(frames[1][0], 43);
+    let writes = frames
+        .iter()
+        .filter(|p| p[2] == 0x81)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(writes, expected);
+    assert_eq!(writes[0][0], 33);
+    assert_eq!(writes[1][0], 38);
+    let read_addresses = frames
+        .iter()
+        .filter(|p| p[2] == 0x80)
+        .map(|p| p[0])
+        .collect::<Vec<_>>();
+    assert_eq!(read_addresses, [33, 38].repeat(rows as usize));
     assert_eq!(
         plan.finish().targets[0].code,
-        Meter::new(1, 38).check(Input::Percent(10.)).unwrap().code
+        Meter::new(1, 33).check(Input::Percent(10.)).unwrap().code
     );
     assert_eq!(requests.len(), 4 + 2 * rows as usize);
     assert_eq!(requests[3].1, b"data\r\n");
@@ -242,15 +274,108 @@ fn run(regular: u64, extra: u64) {
     let record = replay::open(&dir).unwrap();
     assert!(record.entry.issues.is_empty(), "{:?}", record.entry.issues);
     assert_eq!(record.series[0].end(), rows);
+    for sec in 0..rows {
+        assert_eq!(record.gas[0].get(1, sec), Some(20.007324));
+        assert_eq!(record.gas[1].get(0, sec), Some(100.));
+    }
     assert_eq!(record.series[1].get(72, rows - 1), Some(8192.));
     println!(
-        "macOS PTY x2, rows={rows}, main_writes={}, gas_writes={}, data request lag in us p50={} p95={} max={}, minute_flush={saved}",
+        "macOS PTY x2, rows={rows}, main_writes={}, gas_writes={}, measurements={}, data request lag in us p50={} p95={} max={}, minute_flush={saved}",
         requests.len(),
-        frames.len(),
+        writes.len(),
+        read_addresses.len(),
         lag[lag.len() / 2],
         lag[lag.len() * 95 / 100],
         lag.last().unwrap()
     );
+}
+
+#[test]
+fn red_meter_pty_distinguishes_received_16_from_transmitted_checksum() {
+    use experiment::{Batch, Receipt, Service, ServiceData};
+    let mut engine = Engine::new(Arc::new(devices::array24()), false, |_| {});
+    let mut port = connect(&engine, Role::Gas);
+    port.set_timeout(Duration::from_secs(2)).unwrap();
+    // Independent byte strings, including the checksum and split replies.
+    let exchange = |port: &mut TTYPort, tx: &[u8], rx: &[u8]| {
+        let mut got = vec![0; tx.len()];
+        port.read_exact(&mut got).unwrap();
+        println!("TX {got:02X?}   RX {rx:02X?}");
+        assert_eq!(got, tx);
+        port.write_all(&rx[..1]).unwrap();
+        if rx.len() > 1 {
+            thread::sleep(Duration::from_millis(2));
+            port.write_all(&rx[1..]).unwrap();
+        }
+    };
+    let ok = [6, 0, 2, 0x80, 5, 0xa2, 0, 0xa2, 0x4f, 0x4b, 0, 0x65];
+    engine
+        .send(Action::Service(Meter::new(1, 33), Service::SetRange(100)))
+        .unwrap();
+    exchange(
+        &mut port,
+        &[
+            0x21, 2, 0x80, 13, 0xa2, 0, 0xa2, 0x27, 0x21, 0x2b, 0x52, 0x45, 0x56, 0x45, 0x52, 0x53,
+            0x45, 0, 0x62,
+        ],
+        &ok,
+    );
+    exchange(
+        &mut port,
+        &[
+            0x21, 2, 0x80, 9, 0xa2, 0, 0xa2, 0x41, 0x49, 0x46, 0x31, 0x30, 0x30, 0, 0x30,
+        ],
+        &ok,
+    );
+    exchange(
+        &mut port,
+        &[0x21, 2, 0x80, 6, 0xa2, 0, 0xa2, 0x52, 0x49, 0x56, 0, 0xbd],
+        &[
+            6, 0, 2, 0x80, 10, 0xa2, 0, 0xa2, 0x31, 0x2c, 0x31, 0x30, 0x30, 0x2c, 0x42, 0, 0x2c,
+        ],
+    );
+    let Notice::Serviced(r) = wait(&engine, 3, |n| matches!(n, Notice::Serviced(_))) else {
+        unreachable!()
+    };
+    assert!(matches!(r.result, Ok(ServiceData::Range(v)) if v.value == 100.));
+
+    let set = |pct| {
+        engine
+            .send(Action::Manual(vec![(
+                Meter::new(6, 38),
+                Input::Percent(pct),
+            )]))
+            .unwrap()
+    };
+    let delivery = || {
+        let Notice::GasDone(Batch::Manual, rows) =
+            wait(&engine, 3, |n| matches!(n, Notice::GasDone(..)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(rows.len(), 1);
+        rows.into_iter().next().unwrap()
+    };
+    set(100.);
+    exchange(
+        &mut port,
+        &[0x26, 2, 0x81, 5, 0x69, 1, 0xa4, 0, 0xc0, 0, 0x56],
+        &[6, 6],
+    );
+    assert_eq!(delivery().status, Receipt::Confirmed);
+    set(50.);
+    for _ in 0..2 {
+        exchange(
+            &mut port,
+            &[0x26, 2, 0x81, 5, 0x69, 1, 0xa4, 0, 0x80, 0, 0x16],
+            &[0x16],
+        );
+    }
+    let reply = delivery();
+    assert_eq!(reply.status, Receipt::Unconfirmed);
+    assert_eq!(reply.attempts, 2);
+    assert!(reply.message.contains("0x16"), "{}", reply.message);
+    engine.shutdown();
 }
 
 #[test]

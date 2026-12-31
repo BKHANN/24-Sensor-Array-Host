@@ -40,7 +40,8 @@ pub fn inspect(dir: &Path) -> Result<Entry, String> {
     {
         return Err("实验采样序号超出范围".into());
     }
-    if m.format != 1
+    if !matches!(m.format, 1 | 2)
+        || (m.format == 2 && m.plan.is_none())
         || m.schema.groups.is_empty()
         || m.schema.groups.len() > 256
         || m.schema.groups.iter().any(|g| {
@@ -68,6 +69,7 @@ pub fn inspect(dir: &Path) -> Result<Entry, String> {
         if p.steps.is_empty()
             || !p.finish().finish()
             || p.meters.is_empty()
+            || (m.format == 2 && p.meters.len() > devices::mfc::MAX_METERS)
             || p.total() > u32::MAX as u64
             || frontier.rows() > p.total()
         {
@@ -177,6 +179,8 @@ pub fn empty(schema: &Schema, limit: usize) -> Vec<Traces> {
 pub struct Replay {
     pub entry: Entry,
     pub series: Vec<Traces>,
+    /// Per instrument, in plan order. One missing frame affects that instrument only.
+    pub gas: Vec<Traces>,
 }
 
 pub fn open(dir: &Path) -> Result<Replay, String> {
@@ -184,6 +188,12 @@ pub fn open(dir: &Path) -> Result<Replay, String> {
     let m = &entry.info;
     let start = start_time(m)?;
     let mut series = empty(&m.schema, usize::MAX);
+    let mut gas = m
+        .plan
+        .iter()
+        .filter(|_| m.format == 2)
+        .flat_map(|p| p.meters.iter().map(|_| Traces::new(5, usize::MAX)))
+        .collect::<Vec<_>>();
     for (i, (file, header)) in m.tables().into_iter().enumerate() {
         let path = dir.join(&file);
         if !path.is_file() {
@@ -234,6 +244,32 @@ pub fn open(dir: &Path) -> Result<Replay, String> {
                             return Err(format!("MFC{} 目标与计划不符", target.id));
                         }
                     }
+                    if m.format == 2 {
+                        let offset = 4 + 2 * p.meters.len();
+                        let mut values = Vec::with_capacity(gas.len());
+                        for (k, meter) in p.meters.iter().enumerate() {
+                            let start = offset + 5 * k;
+                            let fields = std::array::from_fn::<_, 5, _>(|j| {
+                                rec.get(start + j).unwrap_or_default()
+                            });
+                            if fields.iter().all(|f| f.is_empty()) {
+                                values.push(None);
+                                continue;
+                            }
+                            let mut sample = [0.; 5];
+                            for (dst, text) in sample.iter_mut().zip(fields) {
+                                *dst = text
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|v| v.is_finite())
+                                    .ok_or_else(|| format!("MFC{} 实测回包数据不完整", meter.id))?;
+                            }
+                            values.push(Some(sample));
+                        }
+                        for (t, value) in gas.iter_mut().zip(&values) {
+                            t.append(value.as_ref().map(|v| v.as_slice()));
+                        }
+                    }
                 }
                 rows += 1
             }
@@ -246,7 +282,7 @@ pub fn open(dir: &Path) -> Result<Replay, String> {
             entry.issues.push(format!("{file} · 第 {rows} 秒 · {e}"))
         }
     }
-    Ok(Replay { entry, series })
+    Ok(Replay { entry, series, gas })
 }
 
 fn reader(path: &Path, header: &str) -> Result<csv::Reader<fs::File>, String> {

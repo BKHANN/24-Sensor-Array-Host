@@ -1,6 +1,6 @@
 //! Isolated byte-level simulator. It never opens a system port.
 use capture::{Connection, Transport};
-use devices::Device;
+use devices::{Device, mfc};
 use std::{io, sync::Arc, time::Duration};
 
 pub const BOARD: &str = "SIM · ARRAY";
@@ -24,6 +24,7 @@ impl Transport for Demo {
         Ok(Box::new(Port {
             device: self.0.clone(),
             gas: name == GAS,
+            meters: Default::default(),
             replies: vec![],
             tick: 0,
             heat: [2480.; 24],
@@ -33,19 +34,99 @@ impl Transport for Demo {
 struct Port {
     device: Arc<Device>,
     gas: bool,
+    meters: [SimMeter; mfc::MAX_METERS],
     replies: Vec<u8>,
     tick: u64,
     heat: [f64; 24],
 }
 
+struct SimMeter {
+    code: u16,
+    scale: u32,
+    prepared: bool,
+}
+impl Default for SimMeter {
+    fn default() -> Self {
+        Self {
+            code: 0x4000,
+            scale: 200,
+            prepared: false,
+        }
+    }
+}
+impl SimMeter {
+    fn reply(&mut self, frame: &[u8]) -> io::Result<Vec<u8>> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "模拟总线收到错误指令");
+        if frame.len() < 9
+            || frame[1] != 2
+            || frame[3] as usize + 6 != frame.len()
+            || frame[frame.len() - 2] != 0
+            || mfc::checksum(&frame[1..frame.len() - 1]) != frame[frame.len() - 1]
+        {
+            return Err(invalid());
+        }
+        let payload = &frame[4..frame.len() - 2];
+        if let [0x69, 1, 0xa4, lo, hi] = *payload
+            && frame[2] == 0x81
+        {
+            self.code = u16::from_le_bytes([lo, hi]);
+            if self.code < 0x4000 {
+                return Err(invalid());
+            }
+            self.prepared = false;
+            return Ok(vec![6, 6]);
+        }
+        if frame[2] != 0x80 {
+            return Err(invalid());
+        }
+        let mut result = payload[..3].to_vec();
+        let armed = std::mem::take(&mut self.prepared);
+        match payload {
+            [0x6a, 1, 0xaa] => {
+                // Independent raw sensor words, never a textual echo of the request.
+                let flow = self.code.saturating_sub(3).max(0x4000);
+                for word in [flow, 4428, self.code - 0x4000, 2863] {
+                    result.extend(word.to_le_bytes());
+                }
+            }
+            [0x6a, 1, 0xac] => result.extend([
+                0x37, 0x40, 0x54, 0x11, 0x73, 5, 0x72, 5, 0xf9, 0x1c, 0xbc, 10,
+            ]),
+            [0xa2, 0, 0xa2, rest @ ..] => match rest {
+                b"RIV" => result.extend(format!("1,{},B", self.scale).bytes()),
+                b"'!+REVERSE" => {
+                    self.prepared = true;
+                    result.extend(b"OK");
+                }
+                _ if armed && rest.starts_with(b"AIF") => {
+                    self.scale = std::str::from_utf8(&rest[3..])
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(invalid)?;
+                    result.extend(b"OK");
+                }
+                _ => return Err(invalid()),
+            },
+            _ => return Err(invalid()),
+        }
+        let mut response = vec![6, 0, 2, 0x80, result.len() as u8];
+        response.extend(result);
+        response.push(0);
+        response.push(mfc::checksum(&response[2..]));
+        Ok(response)
+    }
+}
+
 impl Port {
     fn reply(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
         if self.gas {
-            return if request.len() == 9 {
-                Ok(vec![6, 6])
-            } else {
-                Err(io::Error::other("模拟总线收到错误指令"))
-            };
+            let meter = request
+                .first()
+                .and_then(|a| a.checked_sub(mfc::FIRST_ADDRESS))
+                .and_then(|i| self.meters.get_mut(i as usize))
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            return meter.reply(request);
         }
         let sec = self.tick as f64;
         if self.device.id == "binary-demo" && request.len() == 2 {

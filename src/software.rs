@@ -24,6 +24,8 @@ pub(crate) struct Renderer {
     bgra: bool,
     base: Vec<[u8; 4]>,
     last: Vec<egui::ClippedPrimitive>,
+    last_layers: Vec<lines::Layer>,
+    includes_layers: bool,
     size: (usize, usize, f32),
 }
 
@@ -96,6 +98,16 @@ fn unchanged(a: &[egui::ClippedPrimitive], b: &[egui::ClippedPrimitive]) -> bool
         })
 }
 
+fn unchanged_layers(a: &[lines::Layer], b: &[lines::Layer]) -> bool {
+    use lines::Layer::*;
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| match (a, b) {
+            (Series(p, r), Series(q, s)) => r == s && p == q,
+            (Widgets(x), Widgets(y)) => unchanged(x, y),
+            _ => false,
+        })
+}
+
 impl Renderer {
     pub(crate) fn new(order: ColorFieldOrder) -> Self {
         Self {
@@ -104,6 +116,8 @@ impl Renderer {
             lines: lines::Coverage::default(),
             base: Vec::new(),
             last: Vec::new(),
+            last_layers: Vec::new(),
+            includes_layers: false,
             size: (0, 0, 0.),
             bgra: matches!(order, ColorFieldOrder::Bgra),
         }
@@ -122,7 +136,22 @@ impl Renderer {
             .set
             .iter()
             .any(|(id, delta)| *id != egui::TextureId::default() || delta.is_whole());
-        if size != self.size || invalidate || !unchanged(&scene.jobs, &self.last) {
+        let redraw = size != self.size || invalidate || !unchanged(&scene.jobs, &self.last);
+        // A pointer moving over a stationary chart can produce identical
+        // layers. After two identical frames, reuse the composited pixels in
+        // the existing base buffer. A changed layer forces a fresh base.
+        let stable = !redraw
+            && !scene.layers.is_empty()
+            && textures.set.is_empty()
+            && free.is_empty()
+            && scene.columns.is_none()
+            && scene.overlay.is_empty()
+            && unchanged_layers(&scene.layers, &self.last_layers);
+        if stable && self.includes_layers {
+            screen.copy_from_slice(&self.base);
+            return;
+        }
+        if redraw || self.includes_layers {
             self.base.resize(w * h, [0; 4]);
             self.base.fill([0; 4]);
             let mut target = BufferMutRef::new(&mut self.base, w, h);
@@ -146,19 +175,24 @@ impl Renderer {
             );
             textures.set.clear();
         }
-        for layer in scene.layers {
+        for layer in &scene.layers {
             match layer {
                 lines::Layer::Series(path, clip) => {
-                    self.lines.paint(screen, size, &path, clip, self.bgra)
+                    self.lines.paint(screen, size, path, *clip, self.bgra)
                 }
                 lines::Layer::Widgets(batch) => self.gui.render(
                     &mut BufferMutRef::new(screen, w, h),
-                    &batch,
+                    batch,
                     &textures,
                     scene.scale,
                 ),
             }
         }
+        if stable {
+            self.base.copy_from_slice(screen);
+        }
+        self.last_layers = scene.layers;
+        self.includes_layers = stable;
         if !free.is_empty() {
             textures.free = free;
             self.gui.render(
@@ -169,6 +203,45 @@ impl Renderer {
             );
         }
     }
+}
+
+#[test]
+fn repeated_dense_frames_refresh_after_a_path_change_or_removal() {
+    let mut renderer = Renderer::new(ColorFieldOrder::Rgba);
+    let mut pixels = vec![[0; 4]; 128 * 36];
+    let mut render = |height: Option<f32>| {
+        let layers = height
+            .into_iter()
+            .map(|y| {
+                let path = egui::epaint::PathShape::line(
+                    (0..128).map(|x| egui::pos2(x as f32, y)).collect(),
+                    egui::Stroke::new(1.5_f32, egui::Color32::RED),
+                );
+                lines::Layer::Series(
+                    path,
+                    Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128., 36.)),
+                )
+            })
+            .collect();
+        let frame = Scene {
+            jobs: vec![],
+            overlay: vec![],
+            textures: Default::default(),
+            scale: 1.,
+            columns: None,
+            layers,
+        };
+        pixels.fill([43; 4]);
+        renderer.paint(&mut pixels, 128, 36, frame);
+        pixels.clone()
+    };
+    let a = render(Some(7.));
+    assert!(a == render(Some(7.)));
+    assert!(a == render(Some(7.)));
+    let b = render(Some(12.));
+    assert!(b != a);
+    assert!(b == render(Some(12.)));
+    assert!(render(None).iter().all(|p| *p == [0; 4]));
 }
 
 struct Native {

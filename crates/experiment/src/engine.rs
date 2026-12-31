@@ -3,7 +3,10 @@
 use crate::{
     archive::{Write, Writer, Written},
     demo::Demo,
-    io::{self, Batch, BoardJob, BoardReply, GasJob, GasReply, Gate, Halt, Report, Use},
+    io::{
+        self, Batch, BoardJob, BoardReply, BusRequest, GasJob, GasReply, Gate, Halt, Measurement,
+        Report, Scan, Service, ServiceResult, Use,
+    },
     model::*,
     platform::{self, Inhibitor},
     script::{Meter, Plan, check_addresses},
@@ -37,6 +40,8 @@ pub enum Action {
     Preview(bool),
     Heat(Heat),
     Manual(Vec<(Meter, Input)>),
+    Probe(Vec<Meter>),
+    Service(Meter, Service),
     Rules(crate::alarms::Rules),
     Start(Start),
     SaveEvery(u64),
@@ -49,6 +54,8 @@ pub enum Operation {
     ReadOnly,
     Heat,
     Manual,
+    Probe,
+    Service,
 }
 
 #[derive(Debug)]
@@ -62,6 +69,8 @@ pub enum Notice {
     Heat(Result<Heat, String>),
     Meter(Batch, Delivery),
     GasDone(Batch, Vec<Delivery>),
+    Readings(Option<u64>, Vec<Measurement>),
+    Serviced(ServiceResult),
     Started {
         dir: PathBuf,
         info: Box<Meta>,
@@ -154,6 +163,7 @@ impl Engine {
                     monitor: Default::default(),
                     board_busy: false,
                     manual_busy: false,
+                    probe_busy: false,
                     preview: None,
                     run: None,
                     starting: None,
@@ -186,7 +196,11 @@ impl Engine {
                 return Err("操作队列已满".into());
             }
         } else {
-            let gate = matches!(action, Action::Manual(_) | Action::Heat(_)).then(|| {
+            let gate = matches!(
+                action,
+                Action::Manual(_) | Action::Heat(_) | Action::Service(..) | Action::Probe(_)
+            )
+            .then(|| {
                 self.active
                     .lock()
                     .unwrap()
@@ -264,9 +278,10 @@ struct Coordinator {
     active: Signal,
     ports: [Option<Port>; 2],
     board: Option<Worker<BoardJob, BoardReply>>,
-    bus: Option<Worker<GasJob, GasReply>>,
+    bus: Option<Worker<BusRequest, GasReply>>,
     board_busy: bool,
     manual_busy: bool,
+    probe_busy: bool,
     preview: Option<Duration>,
     idle: Gate,
     last_heat: Option<Heat>,
@@ -286,7 +301,8 @@ impl Coordinator {
                 }
             }
             self.process_io();
-            if self.starting.is_some() && !self.board_busy && !self.manual_busy {
+            if self.starting.is_some() && !self.board_busy && !self.manual_busy && !self.probe_busy
+            {
                 let spec = self.starting.take().unwrap();
                 if let Err(e) = self.start(spec) {
                     *self.active.lock().unwrap() = None;
@@ -297,8 +313,11 @@ impl Coordinator {
             if !self.quit.load(Ordering::Acquire) {
                 self.idle_tasks();
             }
-            let fast =
-                self.run.is_some() || self.preview.is_some() || self.manual_busy || self.board_busy;
+            let fast = self.run.is_some()
+                || self.preview.is_some()
+                || self.manual_busy
+                || self.probe_busy
+                || self.board_busy;
             let wait = Duration::from_millis(if fast { 4 } else { 65 });
             if let Ok(action) = rx.recv_timeout(wait)
                 && !self.quit.load(Ordering::Acquire)
@@ -311,6 +330,8 @@ impl Coordinator {
                     Action::ReadOnly => Some(Operation::ReadOnly),
                     Action::Heat(_) => Some(Operation::Heat),
                     Action::Manual(_) => Some(Operation::Manual),
+                    Action::Probe(_) => Some(Operation::Probe),
+                    Action::Service(..) => Some(Operation::Service),
                     _ => None,
                 };
                 let result = if action.gate.as_ref().is_some_and(Gate::closed) {
@@ -353,6 +374,7 @@ impl Coordinator {
                     w.close()
                 }
                 self.manual_busy = false;
+                self.probe_busy = false;
             }
         }
         self.ports[role.index()] = None;
@@ -416,7 +438,11 @@ impl Coordinator {
                 ));
             }
             Action::Connect(..) | Action::Disconnect(_)
-                if busy || self.manual_busy || self.board_busy || self.pending_heat.is_some() =>
+                if busy
+                    || self.manual_busy
+                    || self.probe_busy
+                    || self.board_busy
+                    || self.pending_heat.is_some() =>
             {
                 return Err("请等待设备操作完成后再更换串口".into());
             }
@@ -443,6 +469,40 @@ impl Coordinator {
                 target.encode()?;
                 self.pending_heat = Some(target);
             }
+            Action::Probe(meters) => {
+                if busy || self.manual_busy || self.probe_busy || meters.is_empty() {
+                    return Err("当前无法读取流量计".into());
+                }
+                check_addresses(&meters)?;
+                self.bus
+                    .as_ref()
+                    .ok_or("流量计未连接")?
+                    .submit(BusRequest::Scan(Scan {
+                        sec: None,
+                        meters: meters.iter().map(|m| (m.id, m.address)).collect(),
+                        deadline: self.clock.now() + SECOND,
+                        gate: self.idle.clone(),
+                    }))?;
+                self.probe_busy = true;
+            }
+            Action::Service(meter, op) => {
+                if busy || self.manual_busy || self.probe_busy {
+                    return Err("实验或总线操作期间禁止量程和状态操作".into());
+                }
+                check_addresses(std::slice::from_ref(&meter))?;
+                if let Service::SetRange(n) = op {
+                    devices::mfc::set_range_frame(meter.address, n)?;
+                }
+                self.bus
+                    .as_ref()
+                    .ok_or("流量计未连接")?
+                    .submit(BusRequest::Service {
+                        meter,
+                        op,
+                        gate: self.idle.clone(),
+                    })?;
+                self.manual_busy = true;
+            }
             Action::Manual(items) => {
                 if locked || self.run.as_ref().is_some_and(|r| r.plan.is_some()) || self.manual_busy
                 {
@@ -456,16 +516,19 @@ impl Coordinator {
                     .iter()
                     .map(|(m, input)| m.check(*input))
                     .collect::<Result<Vec<_>, _>>()?;
-                self.bus.as_ref().ok_or("流量计未连接")?.submit(GasJob {
-                    batch: Batch::Manual,
-                    targets,
-                    sec: None,
-                    deadline: Duration::MAX,
-                    gate: self
-                        .run
-                        .as_ref()
-                        .map_or_else(|| self.idle.clone(), |r| r.gate.clone()),
-                })?;
+                self.bus
+                    .as_ref()
+                    .ok_or("流量计未连接")?
+                    .submit(BusRequest::Write(GasJob {
+                        batch: Batch::Manual,
+                        targets,
+                        sec: None,
+                        deadline: Duration::MAX,
+                        gate: self
+                            .run
+                            .as_ref()
+                            .map_or_else(|| self.idle.clone(), |r| r.gate.clone()),
+                    }))?;
                 self.manual_busy = true;
             }
             Action::Start(spec) => {
@@ -507,7 +570,7 @@ impl Coordinator {
                 self.out
                     .send(Notice::Heat(Err("休眠中断，已取消待发的加热设置".into())));
             }
-            if self.board_busy || self.manual_busy || platform::suspended() {
+            if self.board_busy || self.manual_busy || self.probe_busy || platform::suspended() {
                 return;
             }
             self.idle = Gate::new();
@@ -565,7 +628,7 @@ impl Coordinator {
             return Err("已取消启动".into());
         }
         let mut info = Meta {
-            format: 1,
+            format: if linked { 2 } else { 1 },
             name: spec.name,
             kind: if linked {
                 "联动实验"
@@ -645,6 +708,9 @@ impl Coordinator {
             stopped_sent: false,
             final_sent: false,
             pending_quality: None,
+            pending_row: None,
+            readings: None,
+            missing_meters: vec![],
             missing: vec![0; self.device.queries().len()],
             out: self.out.clone(),
             reason: String::new(),
@@ -791,6 +857,39 @@ impl Coordinator {
         }
         while let Some(reply) = self.bus.as_ref().map(|b| b.rx.try_recv()) {
             match reply {
+                Ok(GasReply::Readings {
+                    sec,
+                    values,
+                    broken,
+                }) => {
+                    if let Some(k) = sec {
+                        if let Some(r) = &mut self.run
+                            && Some(k) == r.live_sec()
+                        {
+                            r.readings = Some(values);
+                        }
+                    } else {
+                        self.probe_busy = false;
+                        self.out.send(Notice::Readings(None, values));
+                    }
+                    if broken {
+                        if let Some(r) = &mut self.run
+                            && r.plan.is_some()
+                        {
+                            r.fail(Halt::Fault, "流量计总线断开");
+                            r.unavailable_finish();
+                        }
+                        self.out.send(Notice::Error("流量计总线已断开".into()));
+                        self.close(Role::Gas);
+                    }
+                }
+                Ok(GasReply::Serviced(result, broken)) => {
+                    self.manual_busy = false;
+                    self.out.send(Notice::Serviced(result));
+                    if broken {
+                        self.close(Role::Gas);
+                    }
+                }
                 Ok(GasReply::Progress(batch, r)) => self.out.send(Notice::Meter(batch, r)),
                 Ok(GasReply::Log(mut e)) => {
                     if let Some(r) = &self.run {
@@ -897,6 +996,7 @@ impl Coordinator {
             }
         }
         let now = self.clock.now();
+        r.commit_row(r.gate.closed() || now >= r.origin + Duration::from_secs(r.next));
         if r.writer.tx.len() > 1024 {
             r.fail(Halt::Disk, "归档积压，正在停止采集并等待保存")
         }
@@ -911,6 +1011,7 @@ impl Coordinator {
             r.stop(self);
         }
         if r.stopped {
+            r.commit_row(true);
             if !r.finish_sent {
                 r.finish(self, None)
             }
@@ -945,7 +1046,7 @@ impl Coordinator {
                 let mut info =
                     crate::archive::load_json::<Meta>(&r.writer.dir.join(crate::archive::META))
                         .unwrap_or_else(|_| Meta {
-                            format: 1,
+                            format: if r.plan.is_some() { 2 } else { 1 },
                             name: "未归档".into(),
                             kind: "未知".into(),
                             simulated: self.sim,
@@ -999,6 +1100,9 @@ struct Run {
     stopped_sent: bool,
     final_sent: bool,
     pending_quality: Option<Vec<Option<bool>>>,
+    pending_row: Option<Row>,
+    readings: Option<Vec<Measurement>>,
+    missing_meters: Vec<u32>,
     missing: Vec<u8>,
     out: Out,
     reason: String,
@@ -1045,8 +1149,52 @@ impl Run {
                 .map(|(v, cancel)| (!cancel).then_some(v.is_some()))
                 .collect(),
         );
-        let point = Point::from(&r.row);
-        if self.writer.tx.send(Write::Row(r.row)).is_err() {
+        self.pending_row = Some(r.row);
+    }
+    /// Join by scheduled second, never by arrival order. Expiry and stop
+    /// release the board row even if the second port did not respond.
+    fn commit_row(&mut self, force: bool) {
+        if !force && self.plan.is_some() && self.readings.is_none() {
+            return;
+        }
+        let Some(mut row) = self.pending_row.take() else {
+            return;
+        };
+        if let Some(plan) = &self.plan {
+            let mut values = self.readings.take().unwrap_or_default();
+            let mut missing = Vec::new();
+            for m in &plan.meters {
+                let sample = values
+                    .iter()
+                    .find(|v| v.id == m.id && v.address == m.address);
+                if let Some(Ok(value)) = sample.map(|v| &v.value) {
+                    row.gas.insert(m.id, *value);
+                } else {
+                    missing.push(m.id);
+                    if !self.missing_meters.contains(&m.id) && !self.gate.closed() {
+                        let why = sample
+                            .and_then(|v| v.value.as_ref().err())
+                            .map_or("本秒未收到实测", String::as_str);
+                        self.log(Event::new(
+                            Some(row.sec),
+                            "配气实测缺失",
+                            format!("MFC{} · {why}", m.id),
+                        ));
+                    }
+                    if sample.is_none() {
+                        values.push(Measurement {
+                            id: m.id,
+                            address: m.address,
+                            value: Err("本秒未收到实测".into()),
+                        });
+                    }
+                }
+            }
+            self.out.send(Notice::Readings(Some(row.sec), values));
+            self.missing_meters = missing;
+        }
+        let point = Point::from(&row);
+        if self.writer.tx.send(Write::Row(row)).is_err() {
             self.fail(Halt::Disk, "归档任务已退出")
         }
         self.out.send(Notice::Sample(point));
@@ -1104,7 +1252,10 @@ impl Run {
             gate: self.gate.clone(),
         };
         self.log(Event::new(sec, "结束步骤", "end, Finish"));
-        if c.bus.as_ref().is_none_or(|w| w.submit(job).is_err()) {
+        if c.bus
+            .as_ref()
+            .is_none_or(|w| w.submit(BusRequest::Write(job)).is_err())
+        {
             self.unavailable_finish()
         }
     }
@@ -1185,7 +1336,10 @@ impl Run {
                         "计划切步",
                         format!("{} · {}", step.number, step.label),
                     ));
-                    if c.bus.as_ref().is_none_or(|w| w.submit(job).is_err()) {
+                    if c.bus
+                        .as_ref()
+                        .is_none_or(|w| w.submit(BusRequest::Write(job)).is_err())
+                    {
                         self.fail(Halt::Fault, "配气任务不可用");
                         return;
                     }
@@ -1200,6 +1354,22 @@ impl Run {
         }
         if self.gate.closed() {
             return;
+        }
+        if let Some(plan) = &self.plan {
+            self.readings = None;
+            let scan = Scan {
+                sec: Some(sec),
+                meters: plan.meters.iter().map(|m| (m.id, m.address)).collect(),
+                gate: self.gate.clone(),
+                deadline: period.end.saturating_sub(Duration::from_millis(20)),
+            };
+            if c.bus
+                .as_ref()
+                .is_none_or(|w| w.submit(BusRequest::Scan(scan)).is_err())
+            {
+                self.fail(Halt::Fault, "流量计读取任务不可用");
+                return;
+            }
         }
         let job = BoardJob::Read {
             kind: Use::Sample,
@@ -1274,12 +1444,16 @@ mod tests {
         }
         fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
             let mut log = self.writes.lock().unwrap();
-            log.push(bytes.to_vec());
+            // This log counts board operations and control writes. The linked
+            // readback stream is checked separately against every archived row.
+            if bytes.get(4..7) != Some(&[0x6a, 1, 0xaa]) {
+                log.push(bytes.to_vec());
+            }
             if bytes == b"status\r\n" && self.unplug_board.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             self.malformed = bytes == b"status\r\n" && log.len() >= self.fail_at
-                || bytes.len() == 9 && self.drop_ack;
+                || bytes.len() == 11 && self.drop_ack;
             self.waiting = (bytes == b"status\r\n" && self.hold.load(Ordering::Acquire))
                 || (bytes == b"data\r\n" && self.hold_data.load(Ordering::Acquire));
             self.link.write_all(bytes)
@@ -1316,7 +1490,7 @@ mod tests {
         Recipe {
             draft,
             extra,
-            meters: vec![Meter::new(1, 38), Meter::new(6, 43)],
+            meters: vec![Meter::new(1, 33), Meter::new(6, 38)],
             source: "已修改.txt".into(),
             modified: true,
         }
@@ -1443,8 +1617,19 @@ mod tests {
                 .iter()
                 .map(|v| v[0])
                 .collect::<Vec<_>>(),
-            [38, 43, 38, 43]
+            [33, 38, 33, 38]
         );
+        let record = crate::replay::open(&dir).unwrap();
+        assert!(record.entry.issues.is_empty(), "{:?}", record.entry.issues);
+        assert_eq!(record.gas.len(), 2);
+        assert_eq!(record.gas[0].end(), 63);
+        for sec in 0..63 {
+            assert_eq!(record.gas[0].get(4, sec), Some(28.63));
+            assert_eq!(
+                record.gas[1].get(1, sec),
+                Some(if sec < 60 { 99.981689 } else { 0. })
+            );
+        }
         let text = std::fs::read_to_string(dir.join("mfc.csv")).unwrap();
         assert!(
             text.lines()
@@ -1461,6 +1646,23 @@ mod tests {
         assert_eq!(t.board.lock().unwrap().len(), 126);
         assert_eq!(t.faults.load(Ordering::SeqCst), 0);
     }
+    #[test]
+    fn linked_run_refuses_configuration_and_manual_probes_without_writing() {
+        let t = Rig::new(usize::MAX, false);
+        t.start(Some(recipe(0)));
+        t.until(0);
+        let before = t.gas.lock().unwrap().clone();
+        let m = Meter::new(1, 33);
+        t.e.send(Action::Service(m.clone(), Service::SetRange(100)))
+            .unwrap();
+        t.wait(|n| matches!(n, Notice::Blocked(Operation::Service, _)));
+        t.e.send(Action::Probe(vec![m])).unwrap();
+        t.wait(|n| matches!(n, Notice::Blocked(Operation::Probe, _)));
+        assert_eq!(*t.gas.lock().unwrap(), before);
+        t.e.stop();
+        let _ = t.end();
+    }
+
     #[test]
     fn stop_between_periods_preserves_only_started_rows() {
         let t = Rig::new(usize::MAX, false);
@@ -1572,7 +1774,7 @@ mod tests {
                 .iter()
                 .map(|v| v[0])
                 .collect::<Vec<_>>(),
-            [38, 43, 38, 43, 38, 43, 38, 43]
+            [33, 38, 33, 38, 33, 38, 33, 38]
         );
         assert!(
             m.finish
@@ -1586,8 +1788,8 @@ mod tests {
         t.e.send(Action::ReadOnly).unwrap();
         t.wait(|n| matches!(n, Notice::Test(_)));
         t.e.send(Action::Manual(vec![
-            (Meter::new(1, 38), Input::Percent(0.)),
-            (Meter::new(6, 43), Input::Missing),
+            (Meter::new(1, 33), Input::Percent(0.)),
+            (Meter::new(6, 38), Input::Missing),
         ]))
         .unwrap();
         t.wait(|n| matches!(n, Notice::Blocked(Operation::Manual, _)));
@@ -1641,7 +1843,7 @@ mod tests {
         }))
         .unwrap();
         t.e.send(Action::Manual(vec![(
-            Meter::new(1, 38),
+            Meter::new(1, 33),
             Input::Percent(5.),
         )]))
         .unwrap();
